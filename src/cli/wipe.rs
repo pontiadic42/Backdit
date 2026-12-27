@@ -77,6 +77,7 @@ pub fn run_wipe(args: WipeArgs) -> anyhow::Result<()> {
     if let Some(cfg) = &config {
         owned_dirs.insert(cfg.storage.chunks_dir.clone());
         owned_dirs.insert(cfg.storage.data_dir.join("logs"));
+        owned_dirs.insert(cfg.storage.data_dir.join("folder-backups"));
         owned_files.insert(cfg.storage.data_dir.join("metadata.redb"));
     }
 
