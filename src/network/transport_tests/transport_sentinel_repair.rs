@@ -565,7 +565,7 @@ async fn manual_repair_reports_when_missing_pieces_were_not_replaced() {
                 .await
                 .unwrap();
         }
-        // Insist on 14 different hosts, so repair may not put two pieces on one host.
+        // Never put two pieces on one host, so a lost piece really has nowhere to go.
         owner
             .disk
             .config
