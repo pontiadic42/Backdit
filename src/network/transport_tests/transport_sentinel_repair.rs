@@ -993,6 +993,79 @@ fn find_hosted_file_path(root: &std::path::Path, placement_id: PlacementId) -> s
     panic!("hosted file {target} not found under {}", root.display());
 }
 
+// Only Unix reports a file in place of a folder as an internal error of the host.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn small_swarm_repair_never_picks_the_host_that_failed() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let mut hosts = Vec::new();
+        for entropy in 180..183 {
+            hosts.push(Disk::new(entropy).launch(false).await);
+        }
+        let mut owner = private_owner_disk(184, &hosts[0]);
+        let mut config = owner.config.active();
+        config.network.friends = hosts.iter().map(|h| h.peer().to_string()).collect();
+        owner.config =
+            Arc::new(RuntimeConfig::new(config, &owner.temp.path().join("config.toml")).unwrap());
+        let owner = owner.launch(false).await;
+        for host in &hosts {
+            owner_pool(&owner, host)
+                .await
+                .discover(host.peer())
+                .await
+                .unwrap();
+        }
+        let controller = file_controller(&owner).await;
+        let input = owner.disk.temp.path().join("small-swarm.bin");
+        let bytes = b"SMALL_SWARM_REPAIR_".repeat(256);
+        tokio::fs::write(&input, &bytes).await.unwrap();
+        let file = controller.upload_file(input).await.unwrap();
+        let version = owner
+            .db
+            .get_backup_intent(file)
+            .unwrap()
+            .unwrap()
+            .file_version_id;
+        let held_by = |node: &Node| -> Vec<_> {
+            owner
+                .db
+                .placements_for_chunk(file, version, 0)
+                .unwrap()
+                .into_iter()
+                .map(|(_, row)| row)
+                .filter(|row| row.state == crate::metadata::PlacementState::Committed)
+                .filter(|row| row.host.as_ref().unwrap().account_id == node.endpoint().account)
+                .collect()
+        };
+
+        // The host stays online, but it can no longer read what it stored.
+        let broken = &hosts[0];
+        let lost = held_by(broken);
+        assert!(lost.len() >= 4, "14 pieces on 3 hosts");
+        let hosted = broken.disk.temp.path().join("hosted");
+        let folders: std::collections::HashSet<_> = lost
+            .iter()
+            .map(|row| find_hosted_file_path(&hosted, row.id))
+            .map(|path| path.parent().unwrap().to_path_buf())
+            .collect();
+        for folder in folders {
+            std::fs::remove_dir_all(&folder).unwrap();
+            std::fs::write(&folder, b"unreadable").unwrap();
+        }
+
+        controller.repair_file(file).await.unwrap();
+        assert!(held_by(broken).len() < lost.len());
+
+        drop(controller);
+        owner.stop().await;
+        for host in hosts {
+            host.stop().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sentinel_detects_on_disk_bitrot_no_flicker_hedged_download_and_heals() {
     tokio::time::timeout(Duration::from_secs(180), async {
