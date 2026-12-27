@@ -316,6 +316,15 @@ pub fn rename_resilient(from: &Path, to: &Path) -> io::Result<()> {
     retry_fs_sharing_violation(|| std::fs::rename(from, to))
 }
 
+/// Path beside `dest` named `<dest name><suffix>`, shortening the name so that the result
+/// still fits the 255 units that common filesystems allow for one file name.
+pub fn sibling_with_suffix(dest: &Path, suffix: &str) -> PathBuf {
+    const MAX_NAME: usize = 255;
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let keep = name.floor_char_boundary(MAX_NAME.saturating_sub(suffix.len()));
+    dest.with_file_name(format!("{}{suffix}", &name[..keep]))
+}
+
 /// Persist an already-written temp file into `dest` via rename.
 ///
 /// Intended for streaming workflows where content is written incrementally to a
@@ -326,16 +335,10 @@ pub fn rename_resilient(from: &Path, to: &Path) -> io::Result<()> {
 /// - On Unix, `rename` replaces the destination atomically.
 /// - On Windows, we implement a best-effort replace using a backup rename.
 pub fn persist_temp_file(tmp: &Path, dest: &Path) -> io::Result<()> {
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-
     #[cfg(windows)]
     {
         if dest.exists() {
-            let backup = parent.join(format!(
-                "{}.bak-{}",
-                dest.file_name().unwrap_or_default().to_string_lossy(),
-                Uuid::new_v4()
-            ));
+            let backup = sibling_with_suffix(dest, &format!(".bak-{}", Uuid::new_v4()));
 
             // Move existing destination out of the way.
             rename_resilient(dest, &backup)?;
@@ -365,6 +368,7 @@ pub fn persist_temp_file(tmp: &Path, dest: &Path) -> io::Result<()> {
         // Best-effort directory fsync so the rename is durable.
         #[cfg(unix)]
         {
+            let parent = dest.parent().unwrap_or_else(|| Path::new("."));
             if let Ok(dir) = File::open(parent) {
                 let _ = dir.sync_all();
             }
@@ -421,6 +425,21 @@ mod tests {
         persist_temp_file(&tmp, &dest).unwrap();
         assert!(!tmp.exists());
         assert_eq!(std::fs::read(&dest).unwrap(), b"data");
+    }
+
+    #[test]
+    fn sibling_with_suffix_always_fits_one_file_name() {
+        let dir = Path::new("restored");
+        assert_eq!(
+            sibling_with_suffix(&dir.join("a.txt"), ".partial"),
+            dir.join("a.txt.partial")
+        );
+        for name in ["n".repeat(255), "\u{5199}".repeat(85)] {
+            let sibling = sibling_with_suffix(&dir.join(&name), ".partial");
+            let sibling = sibling.file_name().unwrap().to_str().unwrap();
+            assert!(sibling.len() <= 255 && sibling.ends_with(".partial"));
+            assert!(sibling.len() > 240);
+        }
     }
 
     #[test]
