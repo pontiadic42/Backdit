@@ -812,3 +812,196 @@ async fn store_capsule_supersession_succeeds_on_nearly_full_host_when_net_growth
 
     workers.shutdown(Duration::from_secs(5)).await.unwrap();
 }
+
+#[tokio::test]
+async fn files_from_other_programs_do_not_stop_the_store_from_opening() {
+    let (store, config, dir) = store().await;
+    let a = object(PlacementId::random());
+    store.put(a.clone()).await.unwrap();
+    let root = store.root().to_path_buf();
+    let bucket = object_path(&root, a.placement_id)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    drop(store);
+    let strays = [
+        root.join(".DS_Store"),
+        root.join("desktop.ini"),
+        bucket.join("Thumbs.db"),
+        bucket.join("notes"),
+        bucket.join(format!("{}.bak", a.placement_id)),
+    ];
+    for stray in &strays {
+        fs::write(stray, b"not ours").unwrap();
+    }
+    fs::create_dir(root.join("System Volume Information")).unwrap();
+    fs::create_dir(bucket.join("folder")).unwrap();
+
+    let reopened = HostedObjectStore::open(
+        dir.path().join("hosted"),
+        config,
+        WorkerSet::new(CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+    let usage = reopened.usage().await.unwrap();
+    assert_eq!(usage.object_count, 1);
+    assert_eq!(usage.committed_bytes, a.framed_size());
+    assert_eq!(reopened.get_sealed(a.placement_id).await.unwrap(), Some(a));
+    // They belong to someone else: left alone, never deleted.
+    assert!(strays.iter().all(|stray| stray.exists()));
+}
+
+#[tokio::test]
+async fn unreachable_folder_pauses_hosting_without_reporting_pieces_missing() {
+    let (store, config, dir) = store().await;
+    let missing_drive = dir.path().join("missing-drive");
+    fs::write(&missing_drive, []).unwrap();
+    let open = |root: PathBuf| {
+        HostedObjectStore::open_or_offline(
+            root,
+            config.clone(),
+            WorkerSet::new(CancellationToken::new()),
+        )
+    };
+    let offline = open(missing_drive.join("hosted")).await.unwrap();
+    assert!(offline.is_offline());
+    let usage = offline.usage().await.unwrap();
+    assert_eq!((usage.offered_bytes, usage.available_bytes), (0, 0));
+    let a = object(PlacementId::random());
+    assert!(matches!(
+        offline.put(a.clone()).await,
+        Err(HostedStorageError::Io(_))
+    ));
+    // An error, not "missing": partners must not count it as a lost piece, and garbage
+    // collection must not record an unfinished deletion as done.
+    assert!(offline.get_sealed(a.placement_id).await.is_err());
+    assert!(
+        offline
+            .confirm_absent_durable(a.placement_id)
+            .await
+            .is_err()
+    );
+    assert!(offline.get_capsule_header(a.owner, &[7; 32]).await.is_err());
+
+    // A folder held by another running node is a mistake to report, not a missing drive.
+    assert!(open(store.root().to_path_buf()).await.is_err());
+    // So is a folder that already holds something else.
+    let untyped = dir.path().join("documents");
+    fs::create_dir(&untyped).unwrap();
+    fs::write(untyped.join("letter.txt"), b"mine").unwrap();
+    assert!(open(untyped).await.is_err());
+}
+
+#[tokio::test]
+async fn startup_check_reads_headers_only_and_still_counts_damaged_pieces() {
+    use super::reconcile::header_matches;
+    for encrypted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = BackditConfig::default();
+        config.storage.host_store_encryption = encrypted;
+        let config = Arc::new(RuntimeConfig::new(config, &dir.path().join("config.toml")).unwrap());
+        let open = || {
+            HostedObjectStore::open(
+                dir.path().join("hosted"),
+                config.clone(),
+                WorkerSet::new(CancellationToken::new()),
+            )
+        };
+        let store = open().await.unwrap();
+        let a = object(PlacementId::random());
+        store.put(a.clone()).await.unwrap();
+        let used = store.usage().await.unwrap().committed_bytes;
+        let path = object_path(store.root(), a.placement_id);
+        let intact = fs::read(&path).unwrap();
+        let matches = |bytes: &[u8]| {
+            fs::write(&path, bytes).unwrap();
+            header_matches(&path, a.placement_id, &store.inner.codec).unwrap_or(false)
+        };
+        assert!(matches(&intact));
+        let mut other_version = intact.clone();
+        other_version[9] ^= 1;
+        assert!(!matches(&other_version));
+        assert!(!matches(&intact[..100]));
+        assert!(!matches(&[]));
+
+        // Damage inside the piece is not looked for at startup, but is caught when it is read.
+        let mut damaged = intact.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(matches(&damaged));
+        drop(store);
+        let reopened = open().await.unwrap();
+        let usage = reopened.usage().await.unwrap();
+        assert_eq!((usage.object_count, usage.committed_bytes), (1, used));
+        assert!(matches!(
+            reopened.get_sealed(a.placement_id).await,
+            Err(HostedStorageError::InvalidObject(_))
+        ));
+    }
+}
+
+/// Overwrite a stored file the way a counterfeit drive does once it runs out of real space.
+fn damage(path: &Path) {
+    let len = fs::metadata(path).unwrap().len() as usize;
+    fs::write(path, vec![0; len]).unwrap();
+}
+
+#[tokio::test]
+async fn piece_the_drive_does_not_keep_is_never_acknowledged() {
+    let (store, _config, _dir) = store().await;
+    let kept = object(PlacementId::random());
+    store.put(kept.clone()).await.unwrap();
+    for _ in 0..2 {
+        store.set_before_publish(|tmp| {
+            damage(tmp);
+            Ok(())
+        });
+        let lost = object(PlacementId::random());
+        assert!(matches!(
+            store.put(lost.clone()).await,
+            Err(HostedStorageError::DriveUnreliable)
+        ));
+        assert!(!object_path(store.root(), lost.placement_id).exists());
+    }
+    // The drive has failed twice, so new pieces are refused even without another bad write.
+    assert!(matches!(
+        store.put(object(PlacementId::random())).await,
+        Err(HostedStorageError::DriveUnreliable)
+    ));
+    // What it did keep stays available, and retrying it is not an error.
+    store.put(kept.clone()).await.unwrap();
+    assert_eq!(
+        store.get_sealed(kept.placement_id).await.unwrap(),
+        Some(kept)
+    );
+    assert_eq!(store.usage().await.unwrap().object_count, 1);
+}
+
+#[tokio::test]
+async fn drive_that_overwrites_older_pieces_stops_accepting_new_ones() {
+    let (store, _config, _dir) = store().await;
+    let old = [(); 40].map(|_| object(PlacementId::random()));
+    for piece in &old {
+        store.put(piece.clone()).await.unwrap();
+    }
+    // One damaged piece can be bit rot and does not stop hosting.
+    damage(&object_path(store.root(), old[0].placement_id));
+    for _ in 0..40 {
+        store.put(object(PlacementId::random())).await.unwrap();
+    }
+    for piece in &old {
+        damage(&object_path(store.root(), piece.placement_id));
+    }
+    let mut refused = false;
+    for _ in 0..500 {
+        match store.put(object(PlacementId::random())).await {
+            Ok(()) => {}
+            Err(HostedStorageError::DriveUnreliable) => {
+                refused = true;
+                break;
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    assert!(refused, "damage to older pieces was never noticed");
+}

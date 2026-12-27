@@ -101,6 +101,19 @@ impl DiskCodec {
                 0
             }
     }
+    /// Whether stored bytes start with the wrapper this codec writes, without authenticating
+    /// them. `None` when objects are stored without a wrapper.
+    pub(super) fn wrapper_matches(&self, stored: &[u8]) -> Option<bool> {
+        let Self::HostWrapped { id, .. } = self else {
+            return None;
+        };
+        Some(
+            stored.len() >= OUTER_HEADER
+                && &stored[..8] == OUTER_MAGIC
+                && stored[8..10] == VERSION.to_be_bytes()
+                && stored[10..42] == *id,
+        )
+    }
     pub(super) fn encode(
         &self,
         id: PlacementId,

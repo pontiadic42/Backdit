@@ -4,6 +4,18 @@ pub(super) fn usage(
     inner: &Inner,
     inventory: &Inventory,
 ) -> Result<HostedUsage, HostedStorageError> {
+    if inner.lock.is_none() {
+        // Hosting is paused: nothing is offered, and there is no folder to measure.
+        return Ok(HostedUsage {
+            committed_bytes: 0,
+            object_count: 0,
+            offered_bytes: 0,
+            reserve_bytes: 0,
+            usable_bytes: 0,
+            available_bytes: 0,
+            physical_available_bytes: 0,
+        });
+    }
     let active_cfg = inner.config.active();
     let profile = active_cfg.network.profile;
     let storage_cfg = &active_cfg.storage;
@@ -76,6 +88,22 @@ pub(super) fn check_admission(
     }
     Ok(())
 }
+/// `claim_root` writes this marker once; it disappears together with the drive.
+pub(super) fn root_is_attached(root: &Path) -> bool {
+    fs::read(root.join("store.kind")).is_ok_and(|kind| kind == STORE_KIND)
+}
+/// Refuse to create folders in an empty mount point, which would fill the system disk with
+/// pieces that become unreachable as soon as the hosting drive is mounted again.
+pub(super) fn require_attached(root: &Path) -> Result<(), HostedStorageError> {
+    if root_is_attached(root) {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "Hosting folder is missing or empty; is its drive connected?",
+    )
+    .into())
+}
 pub(super) fn object_path(root: &Path, id: PlacementId) -> PathBuf {
     let name = id.to_string();
     root.join(&name[..2]).join(format!("{name}.hosted"))
@@ -109,12 +137,62 @@ pub(super) fn read_object(
     File::open(path)?
         .take(codec.stored_size((MAX_SEALED_BYTES + HEADER_BYTES) as u64) + 1)
         .read_to_end(&mut bytes)?;
+    parse_object(id, bytes, codec).map(Some)
+}
+/// Verify the stored bytes of one object in full.
+pub(super) fn parse_object(
+    id: PlacementId,
+    bytes: Vec<u8>,
+    codec: &crate::storage::outer::DiskCodec,
+) -> Result<SealedHostedObject, HostedStorageError> {
     let frame = codec.decode(id, bytes)?;
     let object = SealedHostedObject::decode(&frame)?;
     if object.placement_id != id {
         return Err(HostedStorageError::InvalidObject("placement/path mismatch"));
     }
-    Ok(Some(object))
+    Ok(object)
+}
+fn warn_foreign(path: &Path) {
+    tracing::warn!(path = %path.display(), "Ignoring a file that Backdit did not create in the hosting folder");
+}
+/// Placement and suffix of a file this store wrote: `<id>.hosted` or `<id>.tmp.<uuid>`.
+fn parse_object_name<'a>(name: &'a str, prefix: &str) -> Option<(PlacementId, &'a str)> {
+    let (id_hex, suffix) = name.split_once('.')?;
+    let id = PlacementId::from_bytes(hex::decode(id_hex).ok()?.try_into().ok()?);
+    let known = suffix == "hosted"
+        || suffix
+            .strip_prefix("tmp.")
+            .is_some_and(|nonce| uuid::Uuid::parse_str(nonce).is_ok());
+    (known && id.to_string() == id_hex && id_hex.starts_with(prefix)).then_some((id, suffix))
+}
+/// Startup check of one stored object: its headers and length, not its content.
+///
+/// Reading and hashing every piece would take hours on a drive with terabytes of them.
+/// Content is still verified in full whenever a piece is read or audited.
+pub(super) fn header_matches(
+    path: &Path,
+    id: PlacementId,
+    codec: &crate::storage::outer::DiskCodec,
+) -> std::io::Result<bool> {
+    let mut file = File::open(path)?;
+    let stored = file.metadata()?.len();
+    if stored > codec.stored_size((MAX_SEALED_BYTES + HEADER_BYTES) as u64)
+        || stored < codec.stored_size(HEADER_BYTES as u64)
+    {
+        return Ok(false);
+    }
+    let mut header = [0; HEADER_BYTES];
+    file.read_exact(&mut header)?;
+    if let Some(matches) = codec.wrapper_matches(&header) {
+        // The inner frame is encrypted, so the wrapper is all that can be checked cheaply.
+        return Ok(matches);
+    }
+    Ok(&header[..8] == MAGIC
+        && header[8..10] == VERSION.to_be_bytes()
+        && header[10..42] == *id.as_bytes()
+        && crate::common::bytes::read_u64_be(&header, 106)
+            .and_then(|size| size.checked_add(HEADER_BYTES as u64))
+            == Some(stored))
 }
 pub(super) fn reconcile(
     root: &Path,
@@ -131,46 +209,40 @@ pub(super) fn reconcile(
         {
             continue;
         }
-        if !bucket.file_type()?.is_dir() {
-            return Err(HostedStorageError::InvalidObject("unexpected store entry"));
-        }
         let prefix = bucket.file_name().to_string_lossy().into_owned();
-        if prefix.len() != 2
+        // Desktop systems drop their own files (.DS_Store, Thumbs.db, desktop.ini) into any
+        // folder. They are never read or removed, and must not keep the node from starting.
+        if !bucket.file_type()?.is_dir()
+            || prefix.len() != 2
             || !prefix
                 .bytes()
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
         {
-            return Err(HostedStorageError::InvalidObject("invalid bucket"));
+            warn_foreign(&bucket.path());
+            continue;
         }
         for entry in fs::read_dir(bucket.path())? {
             let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                return Err(HostedStorageError::InvalidObject("invalid bucket entry"));
-            }
             let name = entry.file_name().to_string_lossy().into_owned();
-            let (id_hex, suffix) = name
-                .split_once('.')
-                .ok_or(HostedStorageError::InvalidObject("invalid object name"))?;
-            let raw = hex::decode(id_hex)
-                .map_err(|_| HostedStorageError::InvalidObject("invalid placement name"))?;
-            let id = PlacementId::from_bytes(
-                raw.try_into()
-                    .map_err(|_| HostedStorageError::InvalidObject("invalid placement size"))?,
-            );
-            if id.to_string() != id_hex || id_hex[..2] != prefix {
-                return Err(HostedStorageError::InvalidObject(
-                    "invalid placement bucket",
-                ));
-            }
-            if let Some(nonce) = suffix.strip_prefix("tmp.") {
-                uuid::Uuid::parse_str(nonce)
-                    .map_err(|_| HostedStorageError::InvalidObject("invalid temp name"))?;
+            let Some((id, suffix)) = parse_object_name(&name, &prefix)
+                .filter(|_| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            else {
+                warn_foreign(&entry.path());
+                continue;
+            };
+            if suffix != "hosted" {
                 fs::remove_file(entry.path())?;
                 continue;
             }
-            if suffix != "hosted" {
-                return Err(HostedStorageError::InvalidObject("unknown object suffix"));
+            if header_matches(&entry.path(), id, codec).unwrap_or(false) {
+                inventory.bytes = inventory
+                    .bytes
+                    .checked_add(entry.metadata()?.len())
+                    .ok_or(HostedStorageError::QuotaExceeded)?;
+                inventory.count += 1;
+                continue;
             }
+            // Something is off: the full read tells damage from an unsupported version.
             match read_object(&entry.path(), id, codec) {
                 Ok(Some(object)) => {
                     inventory.bytes = inventory
@@ -182,15 +254,15 @@ pub(super) fn reconcile(
                 Ok(None) => {
                     return Err(HostedStorageError::InvalidObject("object disappeared"));
                 }
-                Err(HostedStorageError::InvalidObject(reason)) => {
-                    // Never brick host startup on a single bit-rotted .hosted shard:
+                Err(error @ (HostedStorageError::InvalidObject(_) | HostedStorageError::Io(_))) => {
+                    // Never brick host startup on a single bit-rotted or unreadable .hosted shard:
                     // keep its physical size accounted in inventory so the node boots,
                     // Audit/Get return RemoteError::InvalidRequest, and the owner's
                     // repair + Delete RPC cleans it up.
                     let physical_len = entry.metadata()?.len();
                     tracing::warn!(
                         placement = %id,
-                        reason,
+                        %error,
                         bytes = physical_len,
                         "Corrupted .hosted object detected during startup reconciliation; skipping so node can boot"
                     );

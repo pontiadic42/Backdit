@@ -72,7 +72,7 @@ impl HostService {
                 ..
             } => {
                 let full_cfg = self.objects.config().active();
-                if full_cfg.storage.is_zero_storage(full_cfg.network.profile) {
+                if self.is_zero_storage() || self.objects.is_offline() {
                     let code =
                         if full_cfg.network.profile == crate::config::NetworkProfile::Bootstrap {
                             RemoteError::BootstrapOnly
@@ -443,6 +443,21 @@ impl HostService {
                 let is_audit_op = matches!(body, RequestOperation::Audit { .. });
                 let object = match self.objects.get_sealed(placement).await {
                     Ok(Some(object)) => object,
+                    Ok(None) if self.hosting_drive_lost().await => {
+                        // Say so honestly: owners replace evicted pieces without treating
+                        // this host as a cheater and deleting its own backups in return.
+                        tracing::warn!(
+                            placement = %placement,
+                            "Hosted piece is unavailable because the hosting drive is missing"
+                        );
+                        return Ok((
+                            session,
+                            ResponseOperation::Error {
+                                code: RemoteError::Evicted,
+                            },
+                            vec![],
+                        ));
+                    }
                     Ok(None) => return Err(not_found()),
                     Err(HostedStorageError::InvalidObject(reason)) => {
                         tracing::warn!(
@@ -603,7 +618,7 @@ impl HostService {
             }
             RequestOperation::StoreCapsule { locator, length } => {
                 let full_cfg = self.objects.config().active();
-                if full_cfg.storage.is_zero_storage(full_cfg.network.profile) {
+                if self.is_zero_storage() || self.objects.is_offline() {
                     let code =
                         if full_cfg.network.profile == crate::config::NetworkProfile::Bootstrap {
                             RemoteError::BootstrapOnly

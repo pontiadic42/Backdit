@@ -31,7 +31,10 @@ impl BackditConfig {
         }
         let mut config = self.clone();
         config.storage.data_dir = normalize_path(&config.storage.data_dir, base)?;
-        config.storage.chunks_dir = normalize_path(&config.storage.chunks_dir, base)?;
+        // The hosting folder is often on its own drive. If that drive is missing, keep the path
+        // as written: the node can then start with hosting paused.
+        let chunks_dir = lexical_path(&config.storage.chunks_dir, base)?;
+        config.storage.chunks_dir = resolve_path(&chunks_dir).unwrap_or(chunks_dir);
         config.storage.host_store_key_path = Some(normalize_path(
             config
                 .storage
@@ -242,6 +245,11 @@ pub(crate) fn absolute_config_path(path: &Path) -> Result<PathBuf, ConfigError> 
 }
 
 pub(super) fn normalize_path(path: &Path, base: &Path) -> Result<PathBuf, ConfigError> {
+    resolve_path(&lexical_path(path, base)?)
+}
+
+/// Absolute path without `.` and `..`, computed without touching the disk.
+fn lexical_path(path: &Path, base: &Path) -> Result<PathBuf, ConfigError> {
     use std::path::Component;
     if path.as_os_str().is_empty()
         || (!path.is_absolute()
@@ -273,7 +281,12 @@ pub(super) fn normalize_path(path: &Path, base: &Path) -> Result<PathBuf, Config
             component => lexical.push(component.as_os_str()),
         }
     }
-    let mut existing = lexical.as_path();
+    Ok(lexical)
+}
+
+/// Resolve links in the part of an absolute path that exists.
+fn resolve_path(lexical: &Path) -> Result<PathBuf, ConfigError> {
+    let mut existing = lexical;
     let mut suffix = Vec::new();
     loop {
         match std::fs::symlink_metadata(existing) {
