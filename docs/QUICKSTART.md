@@ -197,6 +197,7 @@ If your machine or drive fails completely, you can recover your backed-up files 
      backdit recovery restore --mnemonic-file ./mnemonic.txt --checkpoint "bkdt-ckpt-v1:<prefix>:<seq>:<hash>"
      # Optional overrides: --quota-gb <GB> --chunks-dir <DIR> --port <PORT>
      ```
+   - **Unreadable index parts:** Each part of the recovery index is tried three times. If a part still cannot be read, the restore fails without changing anything, because the hosts holding it may only be offline. If you cannot wait, `backdit recovery restore --allow-partial-recovery` restores the readable parts. That catalog is incomplete, so it is never published over the complete index: run the restore again later to get the rest, or stop the daemon and run `backdit recovery accept-partial` to give up on the missing parts.
    - **Live upload progress:** Both the Web UI Transfers panel and CLI `backdit put` stream live sub-stripe byte progress, speed, and ETA from the first second of an upload while preserving atomic 64 MB stripe checkpoints in `metadata.redb`.
 3. Restore your files via the Web UI (**Files -> Restore**) or CLI (`backdit get <file_id> <output>`).
 
