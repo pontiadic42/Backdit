@@ -90,25 +90,25 @@ pub(super) fn pause_message_for_error(
         }
     }
 }
-pub(super) fn truncate_filename(name: &str, max_len: usize) -> String {
-    if name.len() <= max_len {
+/// Longest stored name in bytes. Pack indexes and restore destinations use the same limit.
+pub(crate) const MAX_STORED_NAME_BYTES: usize = 255;
+
+/// Shorten `name` to `max_bytes` on a character boundary, keeping its extension when it fits.
+pub(crate) fn truncate_filename(name: &str, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
         return name.to_string();
     }
-
-    // Extract extension
     let extension = Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
-        .map(|e| format!(".{}", e))
+        .map(|e| format!(".{e}"))
+        .filter(|e| e.len() < max_bytes)
         .unwrap_or_default();
-
-    // Calculate max base name length
-    let base_max = max_len.saturating_sub(extension.len()).saturating_sub(1);
-    let base = &name[..name.len().saturating_sub(extension.len())];
-
-    // Truncate base and append extension
-    let truncated_base: String = base.chars().take(base_max).collect();
-    format!("{}{}", truncated_base, extension)
+    let mut end = max_bytes - extension.len();
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{extension}", &name[..end])
 }
 
 impl Controller {
@@ -277,7 +277,7 @@ impl Controller {
                         .to_string_lossy()
                         .into_owned()
                 }),
-                150,
+                MAX_STORED_NAME_BYTES,
             ),
             file_size: size,
             total_chunks: profile.stripe_count(size)?,
@@ -864,5 +864,24 @@ impl Controller {
         }
         self.mark_capsule_dirty();
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    #[test]
+    fn truncate_filename_limits_bytes_and_keeps_the_extension() {
+        let fits = format!("{}.txt", "a".repeat(251));
+        assert_eq!(truncate_filename(&fits, MAX_STORED_NAME_BYTES), fits);
+        for base in ["a", "é", "界", "🙂"] {
+            let long = format!("{}.txt", base.repeat(300));
+            let short = truncate_filename(&long, MAX_STORED_NAME_BYTES);
+            assert!(short.len() <= MAX_STORED_NAME_BYTES && short.len() > 250);
+            assert!(short.ends_with(&format!("{base}.txt")));
+        }
+        let odd = format!("a.{}", "b".repeat(300));
+        assert_eq!(truncate_filename(&odd, 255), odd[..255]);
     }
 }
