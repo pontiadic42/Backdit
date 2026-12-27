@@ -260,6 +260,8 @@ async fn stream_chunked_to_file(
 pub struct TransferQuery {
     /// `"upload"` or `"download"`.
     pub direction: &'static str,
+    /// Follow exactly this transfer. The other fields are ignored when it is set.
+    pub transfer_id: Option<String>,
     pub file_id: Option<String>,
     pub file_name: Option<String>,
     /// Ignore records started before this unix timestamp (stale earlier runs).
@@ -292,6 +294,9 @@ pub enum TransferOutcome {
 /// Pick the newest matching transfer record and map it to a state.
 pub fn evaluate_transfers(transfers: &[Value], query: &TransferQuery) -> Option<TransferState> {
     let matches = |t: &&Value| {
+        if let Some(id) = query.transfer_id.as_deref() {
+            return t["id"].as_str() == Some(id);
+        }
         t["direction"] == query.direction
             && t["started_at"].as_u64().unwrap_or(0) >= query.since
             && query
@@ -491,13 +496,16 @@ impl DaemonClient {
         // The daemon resolves paths against its own cwd, so always send an absolute path.
         let abs = std::path::absolute(file)?;
         let since = unix_now().saturating_sub(1);
-        self.upload_local(&abs).await?;
+        // Name and start time cannot tell apart two uploads of files with the same name, so
+        // they are only a fallback for a daemon that does not report the transfer id.
+        let accepted = self.upload_local(&abs).await?;
         let name = abs
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .filter(|n| n.chars().count() <= 150);
         let query = TransferQuery {
             direction: "upload",
+            transfer_id: accepted["transfer_id"].as_str().map(str::to_owned),
             file_id: None,
             file_name: name,
             since,
@@ -566,6 +574,7 @@ impl DaemonClient {
         let mut last_pct: Option<f64> = None;
         let query = TransferQuery {
             direction: "download",
+            transfer_id: None,
             file_id: Some(file_id.to_string()),
             file_name: None,
             since,
@@ -711,7 +720,8 @@ impl DaemonClient {
     /// Follow a queued background transfer until it ends.
     ///
     /// Waits indefinitely while a matching record is in progress; gives up with
-    /// [`TransferOutcome::NotObserved`] if none appears within `appear_grace`.
+    /// [`TransferOutcome::NotObserved`] if none appears within `appear_grace`. A record that
+    /// disappears again was cancelled or dismissed, which counts as a failure.
     pub async fn wait_for_transfer(
         &self,
         query: &TransferQuery,
@@ -739,6 +749,11 @@ impl DaemonClient {
                 }
                 None if !seen && started.elapsed() >= appear_grace => {
                     return Ok(TransferOutcome::NotObserved);
+                }
+                None if seen => {
+                    return Ok(TransferOutcome::Failed {
+                        error: "the transfer was cancelled or removed before it finished".into(),
+                    });
                 }
                 None => {}
             }
@@ -836,6 +851,7 @@ mod tests {
         ];
         let q = TransferQuery {
             direction: "upload",
+            transfer_id: None,
             file_id: None,
             file_name: Some("a.bin".into()),
             since: 50,
@@ -853,6 +869,7 @@ mod tests {
         );
         let by_id = TransferQuery {
             direction: "upload",
+            transfer_id: None,
             file_id: Some("other".into()),
             file_name: None,
             since: 0,
@@ -866,6 +883,81 @@ mod tests {
                 reason: Some("boom".into())
             })
         );
+    }
+
+    /// Answers one request per entry of `replies` with a `200` JSON body, in order.
+    async fn reply_in_order(replies: Vec<Value>) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for reply in replies {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 4096];
+                let _ = s.read(&mut req).await;
+                let body = reply.to_string();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(head.as_bytes()).await;
+                let _ = s.write_all(body.as_bytes()).await;
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn put_file_follows_its_own_transfer_when_names_match() {
+        let now = unix_now();
+        let t = |id: &str, file: &str, status: &str, at: u64| {
+            json!({"id": id, "direction": "upload", "file_id": file, "file_name": "disk.img",
+                   "status": status, "started_at": at, "percent_complete": 60.0})
+        };
+        // Another folder's disk.img started later and is already finished.
+        let other = t("other", "other-file", "completed", now + 1);
+        let port = reply_in_order(vec![
+            json!({"accepted": true, "transfer_id": "mine"}),
+            json!([other]),
+            json!([other, t("mine", "my-file", "in_progress", now)]),
+            json!([other, t("mine", "my-file", "completed", now)]),
+        ])
+        .await;
+        let outcome = DaemonClient::new(port, "t")
+            .put_file(
+                Path::new("disk.img"),
+                Duration::from_secs(10),
+                Duration::from_millis(1),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            TransferOutcome::Completed {
+                file_id: Some("my-file".into())
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn put_file_fails_when_its_transfer_is_cancelled() {
+        let port = reply_in_order(vec![
+            json!({"accepted": true, "transfer_id": "mine"}),
+            json!([{"id": "mine", "direction": "upload", "status": "in_progress",
+                    "percent_complete": 10.0}]),
+            json!([]),
+        ])
+        .await;
+        let outcome = DaemonClient::new(port, "t")
+            .put_file(
+                Path::new("disk.img"),
+                Duration::from_secs(10),
+                Duration::from_millis(1),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, TransferOutcome::Failed { .. }));
     }
 
     #[tokio::test]
