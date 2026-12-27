@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::{
     Router,
     body::Body,
-    extract::Request,
+    extract::{Request, State},
     http::{Method, StatusCode, Uri, header},
     middleware,
     middleware::Next,
@@ -499,6 +499,11 @@ pub(crate) fn create_router_with_launch_codes(
         .layer(middleware::from_fn(move |req, next| {
             super::concurrency::route_concurrency_middleware(concurrency.clone(), req, next)
         }))
+        // Outside the concurrency limit, so a request keeps its slot until it is really finished
+        .layer(middleware::from_fn_with_state(
+            state.workers.clone(),
+            finish_changes_after_disconnect,
+        ))
         // CORS should be outermost so it can add headers even on auth failures (401)
         .layer(middleware::from_fn(super::error::normalize_errors))
         .layer(cors.clone())
@@ -537,6 +542,26 @@ pub(crate) fn create_router_with_launch_codes(
     }
 
     mount_web_ui(combined, &web_ui_source)
+}
+
+/// Run requests that change something to their end, also when the client goes away.
+///
+/// The server drops a handler when its connection closes, which happens when the browser tab is
+/// closed or the web UI stops waiting. Without this, a folder that takes longer to list than the
+/// web UI waits is never backed up.
+async fn finish_changes_after_disconnect(
+    State(workers): State<crate::workers::WorkerSet>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    // Reads have no lasting effect: stop those as soon as nobody is waiting for the answer.
+    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+        return next.run(req).await;
+    }
+    workers.spawn(next.run(req)).await.unwrap_or_else(|error| {
+        tracing::error!(%error, "API request handler failed");
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    })
 }
 
 /// Start the API server on the specified port.
