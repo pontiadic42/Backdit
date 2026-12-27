@@ -244,11 +244,12 @@ pub async fn repair_file_handler(
     };
 
     Ok(Json(serde_json::json!({
-        "status": "repaired",
+        "status": result.status(),
         "file_id": result.file_id,
         "chunks_repaired": result.chunks_repaired,
         "shards_regenerated": result.shards_regenerated,
         "new_peer_assignments": result.new_peer_assignments,
+        "chunks_unrepaired": result.chunks_unrepaired,
     })))
 }
 

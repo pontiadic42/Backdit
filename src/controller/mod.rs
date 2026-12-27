@@ -33,7 +33,7 @@ use crate::storage::OwnedShardStore;
 
 // Re-export public items for backward compatibility
 pub use error::ControllerError;
-pub use repair::{AuditFileResult, FileHealth, RepairResult};
+pub use repair::{AuditFileResult, FileHealth, RepairResult, RepairStatus};
 
 /// Admission remains attached until the reconstructed bytes have been consumed.
 pub(crate) struct ReconstructedStripe {

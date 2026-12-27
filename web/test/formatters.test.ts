@@ -1,6 +1,7 @@
 ﻿import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  describeRepairResult,
   middleEllipsis,
   formatAccountIdHex,
   formatAgeSeconds,
@@ -44,4 +45,25 @@ test('computeLedgerGibHours integrates net hosted minus stored balance over elap
   };
   assert.equal(computeLedgerGibHours(ledger, 1000), 1);
   assert.equal(computeLedgerGibHours(ledger, 4600), 2);
+});
+
+test('describeRepairResult only claims completion when no chunk is left damaged', () => {
+  const nothing = { chunks_repaired: 0, shards_regenerated: 0, new_peer_assignments: 0 };
+  const healthy = describeRepairResult({ ...nothing, status: 'healthy', chunks_unrepaired: 0 });
+  assert.equal(healthy.complete, true);
+  assert.match(healthy.message, /Nothing to repair/);
+
+  const stuck = describeRepairResult({ ...nothing, status: 'incomplete', chunks_unrepaired: 3 });
+  assert.equal(stuck.complete, false);
+  assert.match(stuck.message, /not complete: 3 chunk\(s\)/);
+
+  const repaired = describeRepairResult({
+    status: 'repaired',
+    chunks_repaired: 1,
+    shards_regenerated: 2,
+    new_peer_assignments: 2,
+    chunks_unrepaired: 0,
+  });
+  assert.equal(repaired.complete, true);
+  assert.match(repaired.message, /^Repair complete: 1 chunk/);
 });

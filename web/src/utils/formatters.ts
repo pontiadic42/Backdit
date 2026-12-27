@@ -1,3 +1,5 @@
+import type { RepairFileResult } from '../hooks/apiClient/types';
+
 const BYTE_SECONDS_PER_GIB_HOUR = 1024 * 1024 * 1024 * 3600;
 
 export interface LedgerLike {
@@ -54,4 +56,23 @@ export function computeLedgerGibHours(ledger: LedgerLike, nowSeconds: number): n
   const stored = Number(ledger.bytes_stored_by_peer || 0);
   const accrued = Number(ledger.balance_byte_seconds) + (hosted - stored) * dt;
   return accrued / BYTE_SECONDS_PER_GIB_HOUR;
+}
+
+/** Plain summary of a manual repair; `complete` is false while chunks are still damaged. */
+export function describeRepairResult(result: Omit<RepairFileResult, 'file_id'>): {
+  complete: boolean;
+  message: string;
+} {
+  const { status, chunks_repaired, shards_regenerated, new_peer_assignments } = result;
+  if (status === 'healthy') {
+    return { complete: true, message: 'Nothing to repair: every chunk was checked and is healthy.' };
+  }
+  const done = `${chunks_repaired} chunk(s) repaired, ${shards_regenerated} shards regenerated across ${new_peer_assignments} new peer assignment(s).`;
+  if (status === 'incomplete') {
+    return {
+      complete: false,
+      message: `Repair is not complete: ${result.chunks_unrepaired} chunk(s) still have missing pieces. Either no suitable host was available, or repair is turned off, already running or limited by bandwidth settings. ${done}`,
+    };
+  }
+  return { complete: true, message: `Repair complete: ${done}` };
 }
