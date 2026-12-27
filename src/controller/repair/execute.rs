@@ -578,16 +578,19 @@ impl Controller {
             .await?;
 
         // A host that just failed its piece must not get it back: the repair plan would be refused.
-        // Small swarms may reuse hosts, so the selection above does not exclude them.
-        let failed_accounts: HashSet<_> = committed_rows
-            .iter()
-            .filter(|row| !enforce_distinct && failed_indices.contains(&row.shard_index))
-            .filter_map(|row| row.host.as_ref().map(|host| host.account_id))
-            .collect();
-        candidate_hosts.retain(|ep| !failed_accounts.contains(&ep.account));
-        repair_pool.retain(|ep| !failed_accounts.contains(&ep.account));
-        while candidate_hosts.len() < failed_indices.len() && !repair_pool.is_empty() {
-            candidate_hosts.push(repair_pool.remove(0));
+        // Where hosts may hold several pieces, the selection above does not exclude them.
+        let mut failed_accounts = HashSet::new();
+        if !enforce_distinct {
+            failed_accounts.extend(
+                committed_rows
+                    .iter()
+                    .filter(|row| failed_indices.contains(&row.shard_index))
+                    .filter_map(|row| row.host.as_ref().map(|host| host.account_id)),
+            );
+            candidate_hosts.retain(|ep| !failed_accounts.contains(&ep.account));
+            repair_pool.retain(|ep| !failed_accounts.contains(&ep.account));
+            let missing = failed_indices.len().saturating_sub(candidate_hosts.len());
+            candidate_hosts.extend(repair_pool.drain(..missing.min(repair_pool.len())));
         }
 
         // Pre-flight credit check (#4): skip local disk read & 64 MiB RS encoding when every
