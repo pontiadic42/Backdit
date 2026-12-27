@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 mod distribute;
 mod progress;
+mod resume;
 
 pub(super) struct UploadDriver {
     pub(super) active: Arc<std::sync::Mutex<HashSet<Uuid>>>,
@@ -329,8 +330,23 @@ impl Controller {
         let current_fp = match self.fingerprint_source(path.clone()).await {
             Ok(res) => res,
             Err(ControllerError::Io(ref err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                transfer.status = TransferStatus::Failed;
-                transfer.error = Some("Local source file no longer exists".into());
+                // A missing folder usually means an unplugged drive or network share, so the
+                // upload stays resumable. Only a file gone from its folder is lost.
+                let folder = path.parent().map(Path::to_path_buf);
+                let folder_missing = match folder {
+                    Some(folder) => !tokio::fs::try_exists(folder).await.unwrap_or(false),
+                    None => false,
+                };
+                if folder_missing {
+                    transfer.status = TransferStatus::Paused;
+                    transfer.error = Some(
+                        "Paused: the folder of the original file is not available. If it is on a removable or network drive, reconnect it."
+                            .into(),
+                    );
+                } else {
+                    transfer.status = TransferStatus::Failed;
+                    transfer.error = Some("Local source file no longer exists".into());
+                }
                 transfer.updated_at = crate::common::time::unix_timestamp().unwrap_or(0);
                 let failed = transfer.clone();
                 let _ = self.metadata_work(move |db| db.put_transfer(&failed)).await;
