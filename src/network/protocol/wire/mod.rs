@@ -117,14 +117,22 @@ impl PacketAuth {
             || self.certificate.peer_id.len() > 128
             || self.expires_at <= self.issued_at
             || self.expires_at - self.issued_at > REQUEST_TTL
-            || self.issued_at > now.saturating_add(MAX_FUTURE_SKEW)
-            || now >= self.expires_at
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
-                    "PacketAuth::verify header/time check failed (response={response}, version={}, issued_at={}, expires_at={}, now={now})",
+                    "PacketAuth::verify header check failed (response={response}, version={}, issued_at={}, expires_at={})",
                     self.version, self.issued_at, self.expires_at
+                ),
+            ));
+        }
+        // Clocks that disagree or a slow transfer say nothing about the peer's honesty.
+        if self.issued_at > now.saturating_add(MAX_FUTURE_SKEW) || now >= self.expires_at {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "PacketAuth::verify time check failed (response={response}, issued_at={}, expires_at={}, now={now})",
+                    self.issued_at, self.expires_at
                 ),
             ));
         }

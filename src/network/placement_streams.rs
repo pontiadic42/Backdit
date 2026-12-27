@@ -277,7 +277,7 @@ impl PlacementStreams {
                             error = %err,
                             "Placement response verify_for failed"
                         );
-                        NetworkError::PlacementAuthenticationFailed
+                        verification_error(err)
                     })?;
                 counters.outbound_exchanges.fetch_add(1, Ordering::Relaxed);
                 lease.exchanges += 1;
@@ -364,7 +364,7 @@ impl PlacementStreams {
                                 error = %err,
                                 "Placement response recheck_auth failed"
                             );
-                            let _ = sender.send(Err(NetworkError::PlacementAuthenticationFailed));
+                            let _ = sender.send(Err(verification_error(err)));
                             return;
                         }
                         // Error replies are also signed/correlated; a new proof
@@ -458,6 +458,16 @@ async fn serve(
         }
     }
 }
+/// A reply that is only outside its time window comes from a host whose clock differs from ours
+/// or over a slow link. That must not count as a failed check, which would ban the host.
+fn verification_error(error: io::Error) -> NetworkError {
+    match error.kind() {
+        io::ErrorKind::TimedOut => {
+            NetworkError::PeerUnreachable("Placement response outside its time window".into())
+        }
+        _ => NetworkError::PlacementAuthenticationFailed,
+    }
+}
 fn stream_error(error: io::Error) -> NetworkError {
     match error.kind() {
         io::ErrorKind::PermissionDenied => {
@@ -540,6 +550,64 @@ mod tests {
         for receiver in receivers {
             assert!(receiver.await.is_err());
         }
+    }
+
+    #[test]
+    fn a_reply_outside_its_time_window_is_not_a_failed_check() {
+        let now = protocol::wire::current_time().unwrap();
+        let identity = |entropy| {
+            crate::identity::IdentityBundle::from_mnemonic(
+                &bip39::Mnemonic::from_entropy(&[entropy; 32]).unwrap(),
+                now - 1000,
+            )
+            .unwrap()
+        };
+        let (owner, host) = (identity(92), identity(93));
+        let request = Request::signed(
+            &owner,
+            Some(host.account().account_id()),
+            [0; 32],
+            protocol::RequestOperation::Hello,
+            None,
+            now,
+        )
+        .unwrap();
+        let verify = |clock_difference: i64, tamper: bool| {
+            let mut response = Response::signed(
+                &host,
+                &request.control,
+                [0; 32],
+                protocol::ResponseOperation::Error {
+                    code: protocol::RemoteError::NotFound,
+                },
+                vec![],
+                now.saturating_add_signed(clock_difference),
+            )
+            .unwrap();
+            if tamper {
+                response.control.auth.signature[0] ^= 1;
+            }
+            response
+                .verify_for(
+                    &request.control,
+                    host.device_keypair().public().to_peer_id(),
+                    None,
+                    &[],
+                    now,
+                )
+                .map_err(verification_error)
+        };
+        assert!(verify(-100, false).is_ok());
+        for clock_difference in [-130, 130] {
+            assert!(matches!(
+                verify(clock_difference, false),
+                Err(NetworkError::PeerUnreachable(_))
+            ));
+        }
+        assert!(matches!(
+            verify(0, true),
+            Err(NetworkError::PlacementAuthenticationFailed)
+        ));
     }
 
     #[test]
