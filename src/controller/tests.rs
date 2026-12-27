@@ -572,6 +572,17 @@ async fn resume_upload_marks_missing_local_source_as_failed() {
     progress.status = TransferStatus::Paused;
     db.put_transfer(&progress).unwrap();
 
+    // A file that changed while the app was closed must not look like a running upload.
+    std::fs::write(&missing_path, b"different size").unwrap();
+    progress.status = TransferStatus::InProgress;
+    db.put_transfer(&progress).unwrap();
+    let err = controller.resume_upload(transfer_id).await.unwrap_err();
+    assert!(matches!(err, ControllerError::FileModified));
+    let updated = db.get_transfer(&transfer_id).unwrap().unwrap();
+    assert_eq!(updated.status, TransferStatus::Paused);
+    assert!(updated.error.unwrap().contains("changed"));
+    std::fs::remove_file(&missing_path).unwrap();
+
     let err = controller.resume_upload(transfer_id).await.unwrap_err();
     assert!(matches!(err, ControllerError::FileNotFound { .. }));
     let updated = db.get_transfer(&transfer_id).unwrap().unwrap();
