@@ -226,7 +226,7 @@ async fn download_file(
     );
 
     // Download the file
-    let download_result = controller.download_file(file_id, output.clone()).await;
+    let download_result = controller.download_new_file(file_id, output.clone()).await;
 
     // Stop producers before the durable final metadata flush.
     cancel.cancel();
