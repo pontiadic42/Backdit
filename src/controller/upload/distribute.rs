@@ -1,7 +1,7 @@
 use super::*;
 use crate::account::AccountId;
 
-fn is_peer_failover_error(error: &ControllerError) -> bool {
+pub(super) fn is_peer_failover_error(error: &ControllerError) -> bool {
     matches!(
         error,
         ControllerError::Network(
