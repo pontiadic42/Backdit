@@ -267,6 +267,8 @@ impl GarbageCollector {
     ///   the `72h` grace expires OR when usable host disk crosses `90%`, rate-limited to max `2%`
     ///   of that partner's surplus bytes per day (minimum 1 shard when trimming).
     ///
+    /// Notices are withdrawn once the partner or the disk recovers, or the surplus shrinks.
+    ///
     /// Strictly protects symmetric `1:1` shards, net creditors (`balance_byte_seconds < 0`),
     /// `gc_exempt` trusted accounts, and Recovery Capsules.
     pub(crate) async fn reclaim_surplus_draining_at(&self, now: u64) -> Result<usize, GcError> {
@@ -296,8 +298,13 @@ impl GarbageCollector {
             crate::account::AccountId,
             Vec<crate::metadata::HostedPlacementRecord>,
         > = std::collections::HashMap::new();
+        // Notices from earlier runs. Those still needed are taken out again below.
+        let mut outdated_notices = std::collections::HashSet::new();
         for record in all_records {
             if record.state == HostedPlacementState::Committed {
+                if record.draining_deadline.is_some() {
+                    outdated_notices.insert(record.receipt.placement_id);
+                }
                 by_owner
                     .entry(record.receipt.owner_account_id)
                     .or_default()
@@ -357,8 +364,11 @@ impl GarbageCollector {
             let deadline = now.saturating_add(SURPLUS_DRAIN_GRACE_SECS);
             for record in &mut owner_records {
                 if covered_surplus >= surplus_bytes {
-                    break;
+                    // No longer part of the surplus, so it must not be evicted below.
+                    record.draining_deadline = None;
+                    continue;
                 }
+                outdated_notices.remove(&record.receipt.placement_id);
                 if record.draining_deadline.is_none()
                     && self
                         .db
@@ -404,6 +414,11 @@ impl GarbageCollector {
                 evicted_total += 1;
             }
         }
+
+        // Without this, a partner that recovers would keep an expired notice, and its shards
+        // would be evicted without any grace period the next time draining starts.
+        let outdated_notices: Vec<_> = outdated_notices.into_iter().collect();
+        self.db.clear_hosted_placement_draining(&outdated_notices)?;
 
         if evicted_total > 0 {
             info!(
@@ -757,6 +772,94 @@ mod v013_reclaim_tests {
             db.get_hosted_placement(s4).unwrap().unwrap().state,
             HostedPlacementState::Committed
         );
+    }
+
+    #[tokio::test]
+    async fn partner_that_recovered_gets_a_new_full_eviction_notice() {
+        let now = 1_750_000_000u64;
+        let (_dir, db, _store, host, gc) = make_host_env(100, now).await;
+        let owner = test_account(12);
+        let shard_sz = 8 * 1024 * 1024;
+        let shard = commit_hosted_shard(&db, &host, owner, shard_sz, now - 400);
+        commit_hosted_shard(&db, &host, owner, shard_sz, now - 300);
+        db.update_bilateral_ledger(owner, now, |l| {
+            l.bytes_stored_by_peer = shard_sz;
+            l.balance_byte_seconds = 100;
+        })
+        .unwrap();
+        let set_availability = |online: usize| {
+            let mut stats = PeerStats::default();
+            for i in 0..20 {
+                stats.record_availability_sample(i < online);
+            }
+            db.put_peer(owner.as_bytes(), &stats).unwrap();
+        };
+        let deadline = || {
+            db.get_hosted_placement(shard)
+                .unwrap()
+                .unwrap()
+                .draining_deadline
+        };
+
+        // The partner is unreliable for a while and gets a notice.
+        set_availability(7);
+        gc.reclaim_surplus_draining_at(now).await.unwrap();
+        assert_eq!(deadline(), Some(now + SURPLUS_DRAIN_GRACE_SECS));
+
+        // It recovers before the deadline, so the notice no longer applies.
+        set_availability(20);
+        gc.reclaim_surplus_draining_at(now + SECONDS_PER_DAY)
+            .await
+            .unwrap();
+        assert_eq!(deadline(), None);
+
+        // Two months later it is unreliable again and gets the full notice again.
+        let later = now + 60 * SECONDS_PER_DAY;
+        set_availability(7);
+        assert_eq!(gc.reclaim_surplus_draining_at(later).await.unwrap(), 0);
+        assert_eq!(deadline(), Some(later + SURPLUS_DRAIN_GRACE_SECS));
+    }
+
+    #[tokio::test]
+    async fn notice_is_cancelled_when_the_surplus_shrinks() {
+        let now = 1_750_000_000u64;
+        let (_dir, db, _store, host, gc) = make_host_env(100, now).await;
+        let owner = test_account(13);
+        let shard_sz = 8 * 1024 * 1024;
+        let shards: Vec<_> = (0..3)
+            .map(|i| commit_hosted_shard(&db, &host, owner, shard_sz, now - 400 + i))
+            .collect();
+        let mut stats = PeerStats::default();
+        for i in 0..20 {
+            stats.record_availability_sample(i < 7);
+        }
+        db.put_peer(owner.as_bytes(), &stats).unwrap();
+        let set_stored = |shards: u64| {
+            db.update_bilateral_ledger(owner, now, |l| {
+                l.bytes_stored_by_peer = shards * shard_sz;
+                l.balance_byte_seconds = 100;
+            })
+            .unwrap();
+        };
+        let notified = || -> Vec<bool> {
+            shards
+                .iter()
+                .map(|id| {
+                    let record = db.get_hosted_placement(*id).unwrap().unwrap();
+                    record.draining_deadline.is_some()
+                })
+                .collect()
+        };
+
+        set_stored(1);
+        gc.reclaim_surplus_draining_at(now).await.unwrap();
+        assert_eq!(notified(), [true, true, false]);
+        set_stored(2);
+        gc.reclaim_surplus_draining_at(now + 1).await.unwrap();
+        assert_eq!(notified(), [true, false, false]);
+        set_stored(3);
+        gc.reclaim_surplus_draining_at(now + 2).await.unwrap();
+        assert_eq!(notified(), [false, false, false]);
     }
 
     #[tokio::test]
