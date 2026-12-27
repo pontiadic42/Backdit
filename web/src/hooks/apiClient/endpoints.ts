@@ -65,10 +65,15 @@ export const api = {
     getFile: (id: string): Promise<FileInfo> => apiFetch(`/files/${encodeURIComponent(id)}`),
 
     uploadLocal: (request: LocalUploadRequest): Promise<LocalUploadResponse> =>
-        apiFetch('/files/upload-local', {
-            method: 'POST',
-            body: JSON.stringify(request),
-        }),
+        // Answers once the whole folder is listed, which can take minutes on a slow drive.
+        apiFetch(
+            '/files/upload-local',
+            {
+                method: 'POST',
+                body: JSON.stringify(request),
+            },
+            Infinity
+        ),
 
     downloadLocal: (fileId: string, request: LocalDownloadRequest): Promise<LocalDownloadResponse> =>
         apiFetch(`/files/${encodeURIComponent(fileId)}/download-local`, {
