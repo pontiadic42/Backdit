@@ -24,13 +24,13 @@ pub(crate) struct PlacementObservation {
 }
 impl PlacementObservation {
     pub(crate) fn validate(&self) -> Result<(), MetadataError> {
+        // The placement may be from a time when the clock was ahead, so it can look newer.
         self.placement.validate()?;
         if self.placement.state != PlacementState::Committed
             || self.placement.shard_index >= 14
             || self.placement.chunk_index > u32::MAX as u64
             || self.placement.file_id.is_nil()
             || self.placement.file_version_id.is_nil()
-            || self.observed_at < self.placement.updated_at
         {
             return Err(invalid("invalid repair observation binding"));
         }

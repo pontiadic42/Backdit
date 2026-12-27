@@ -86,6 +86,86 @@ async fn checks_and_repairs_resume_after_the_clock_was_ahead_for_a_while() {
         .unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_started_while_the_clock_was_ahead_can_still_be_repaired() {
+    use crate::metadata::envelope::{deserialize, serialize};
+    use crate::metadata::{TABLE_BACKUP_INTENTS, TABLE_PLACEMENTS};
+    use redb::ReadableTable;
+
+    let mut hosts = Vec::new();
+    for entropy in 175..190 {
+        hosts.push(Disk::new(entropy).launch(false).await);
+    }
+    let owner = Disk::new(190).launch(false).await;
+    for host in &hosts {
+        owner_pool(&owner, host)
+            .await
+            .discover(host.peer())
+            .await
+            .unwrap();
+    }
+    let controller = file_controller(&owner).await;
+    let input = owner.disk.temp.path().join("ahead.bin");
+    tokio::fs::write(&input, b"STARTED_AHEAD_".repeat(128))
+        .await
+        .unwrap();
+    let file = controller.upload_file(input.clone()).await.unwrap();
+    tokio::fs::remove_file(input).await.unwrap();
+
+    // An upload that was started a year ahead and finished later keeps the future times.
+    let ahead = crate::common::time::unix_timestamp().unwrap() + 365 * 86_400;
+    let tx = owner.db.db.begin_write().unwrap();
+    {
+        let mut table = tx.open_table(TABLE_BACKUP_INTENTS).unwrap();
+        let mut backup: crate::metadata::BackupIntent = deserialize(
+            table
+                .get(file.as_bytes().as_slice())
+                .unwrap()
+                .unwrap()
+                .value(),
+        )
+        .unwrap();
+        backup.created_at = ahead;
+        table
+            .insert(
+                file.as_bytes().as_slice(),
+                serialize(&backup).unwrap().as_slice(),
+            )
+            .unwrap();
+        let mut table = tx.open_table(TABLE_PLACEMENTS).unwrap();
+        let rows: Vec<crate::metadata::PlacementRecord> = table
+            .iter()
+            .unwrap()
+            .map(|entry| deserialize(entry.unwrap().1.value()).unwrap())
+            .collect();
+        for mut row in rows {
+            row.created_at = ahead;
+            row.updated_at = ahead;
+            table
+                .insert(
+                    row.id.as_bytes().as_slice(),
+                    serialize(&row).unwrap().as_slice(),
+                )
+                .unwrap();
+        }
+    }
+    tx.commit().unwrap();
+
+    let lost = hosts
+        .iter()
+        .find(|host| !host.db.list_hosted_placements().unwrap().is_empty())
+        .unwrap();
+    let piece = lost.db.list_hosted_placements().unwrap()[0]
+        .receipt
+        .placement_id;
+    lost.objects
+        .delete_for_owner(piece, owner.disk.identity.account().account_id())
+        .await
+        .unwrap();
+    let repair = controller.repair_file(file).await.unwrap();
+    assert_eq!(repair.shards_regenerated, 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_audit_background_verifies_and_enforces_metered_mode() {
     use crate::{

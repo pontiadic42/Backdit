@@ -4,7 +4,7 @@ use redb::{ReadableDatabase, ReadableTable};
 use super::envelope::{deserialize, serialize};
 use super::peer_ops::audit_ops::{OFFLINE_SCHEDULE_HORIZON_SECS, ts_from_be_bytes};
 use super::repair_policy::StripeRepairState;
-use super::repair_records::{PersistedRepairJob, RepairClaim, due_key};
+use super::repair_records::{PersistedRepairJob, PlacementObservation, RepairClaim, due_key};
 use super::tables::*;
 use super::{MetadataDb, MetadataError, PeerStats};
 
@@ -104,6 +104,20 @@ impl MetadataDb {
                 let mut fresh = StripeRepairState::new(state.key, now);
                 fresh.revision = state.revision.saturating_add(1);
                 table.insert(key.as_slice(), serialize(&fresh)?.as_slice())?;
+                changed += 1;
+            }
+
+            let mut table = tx.open_table(TABLE_PLACEMENT_OBSERVATIONS)?;
+            let mut ahead = Vec::new();
+            for entry in table.iter()? {
+                let (key, value) = entry?;
+                let observation: PlacementObservation = deserialize(value.value())?;
+                if observation.observed_at > latest {
+                    ahead.push(key.value().to_vec());
+                }
+            }
+            for key in ahead {
+                table.remove(key.as_slice())?;
                 changed += 1;
             }
 
