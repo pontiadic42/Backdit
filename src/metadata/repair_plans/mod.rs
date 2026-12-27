@@ -171,6 +171,51 @@ pub(super) fn active_plan(
     Ok(Some(plan))
 }
 
+fn unfinished_plans_of_file(
+    tx: &WriteTransaction,
+    file: uuid::Uuid,
+) -> Result<Vec<RepairPlan>, MetadataError> {
+    let index = tx.open_table(TABLE_ACTIVE_REPAIR_PLANS)?;
+    let plans = tx.open_table(TABLE_REPAIR_PLANS)?;
+    let mut found = Vec::new();
+    for entry in index.iter()? {
+        let (_, id) = entry?;
+        let plan: RepairPlan = deserialize(
+            plans
+                .get(id.value())?
+                .ok_or_else(|| invalid("active repair plan is missing"))?
+                .value(),
+        )?;
+        if plan.key.file == file {
+            found.push(plan);
+        }
+    }
+    Ok(found)
+}
+
+pub(super) fn has_unfinished_plan_in_txn(
+    tx: &WriteTransaction,
+    file: uuid::Uuid,
+) -> Result<bool, MetadataError> {
+    Ok(!unfinished_plans_of_file(tx, file)?.is_empty())
+}
+
+/// Keep unfinished plans of this backup valid when only its placement policy changed.
+pub(super) fn set_unfinished_plan_policy_in_txn(
+    tx: &WriteTransaction,
+    backup: &BackupIntent,
+) -> Result<(), MetadataError> {
+    for mut plan in unfinished_plans_of_file(tx, backup.file_id)? {
+        if plan.key.version != backup.file_version_id || plan.backup.policy == backup.policy {
+            continue;
+        }
+        plan.backup.policy = backup.policy;
+        tx.open_table(TABLE_REPAIR_PLANS)?
+            .insert(plan.id.as_bytes().as_slice(), serialize(&plan)?.as_slice())?;
+    }
+    Ok(())
+}
+
 impl MetadataDb {
     /// Commit the original source and assignments with all new journal/placement
     /// rows. A retry returns its original plan, never new uncertain Store IDs.
