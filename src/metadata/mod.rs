@@ -18,6 +18,7 @@
 //! | `TABLE_PLACEMENTS` | `PlacementId` | `PlacementRecord` | Active placement state |
 //! | `TABLE_FILE_HEALTH` | UUID | `FileHealthCache` | Cached health status |
 
+mod audit_order;
 mod backup_ops;
 mod bandwidth_ops;
 pub mod bilateral;
