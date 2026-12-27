@@ -130,6 +130,16 @@ impl Sentinel {
             }
             Err(error) => {
                 warn!(%error, "Recovery capsule republish failed");
+                if let crate::recovery::RecoveryError::NewerIndexElsewhere { .. } = error {
+                    metrics::record_incident(
+                        metrics::IncidentKind::CapsuleWarning,
+                        metrics::IncidentSeverity::Error,
+                        "Another computer with the same 24 words published a newer recovery index. New files on this computer cannot be recovered with the words until you sync the index from here in Settings, which replaces the other one.",
+                        None,
+                        None,
+                    );
+                    return;
+                }
                 metrics::record_incident(
                     metrics::IncidentKind::CapsuleWarning,
                     metrics::IncidentSeverity::Warning,

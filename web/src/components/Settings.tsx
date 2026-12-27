@@ -541,20 +541,32 @@ export function Settings({ onSignOut }: SettingsProps) {
         setNewBuildHash('');
     };
 
-    const handlePublishRecovery = async () => {
+    const publishRecovery = async (replace: boolean) => {
         setRecoveryBusy(true);
         setRecoveryResult(null);
         setError(null);
         try {
-            const res = await api.publishRecovery();
+            const res = await api.publishRecovery(replace);
             setRecoveryResult(`Synced encrypted recovery index (sequence #${res.sequence}).`);
         } catch (err) {
             const norm = normalizeApiError(err);
+            if (
+                norm.code === 'conflict' &&
+                !replace &&
+                window.confirm(
+                    `${norm.message}.\n\nReplace the other computer's index with the one from this computer?`
+                )
+            ) {
+                await publishRecovery(true);
+                return;
+            }
             setError(`${classifyErrorOrigin(norm).label}: ${norm.message}`);
         } finally {
             setRecoveryBusy(false);
         }
     };
+
+    const handlePublishRecovery = () => publishRecovery(false);
 
     const usablePoolPreviewBytes =
         ((Number(quotaGB) || config?.storage.max_capacity_gb || 10) *

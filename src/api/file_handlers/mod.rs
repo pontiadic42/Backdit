@@ -329,9 +329,20 @@ pub async fn recovery_checkpoint_handler(
     })))
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct PublishRecoveryQuery {
+    /// Replace a newer index published by another computer with the same 24 words.
+    #[serde(default)]
+    pub replace: bool,
+}
+
 /// POST /api/v1/recovery/publish - Trigger on-demand recovery capsule publishing
+///
+/// Answers `409 Conflict` if another computer with the same words published a newer index,
+/// unless `?replace=true`.
 pub async fn publish_recovery_handler(
     State(state): State<Arc<ApiState>>,
+    Query(query): Query<PublishRecoveryQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let controller = state
         .controller
@@ -341,9 +352,14 @@ pub async fn publish_recovery_handler(
         .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Daemon unavailable"))?;
 
     let seq = controller
-        .publish_recovery_capsule()
+        .publish_recovery_capsule_with(query.replace)
         .await
-        .map_err(|e| ApiError::from_source(StatusCode::INTERNAL_SERVER_ERROR, e, "recovery"))?;
+        .map_err(|e| match e {
+            crate::recovery::RecoveryError::NewerIndexElsewhere { .. } => {
+                ApiError::new(StatusCode::CONFLICT, e.to_string())
+            }
+            e => ApiError::from_source(StatusCode::INTERNAL_SERVER_ERROR, e, "recovery"),
+        })?;
 
     Ok(Json(serde_json::json!({
         "status": "published",
