@@ -810,6 +810,140 @@ async fn sentinel_detects_on_disk_bitrot_no_flicker_hedged_download_and_heals() 
     .unwrap();
 }
 
+/// A friends-only owner with one host puts all 14 pieces there. When a second friend joins, the
+/// Sentinel and the repair worker must share them out, for direct files and for packed small files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_backup_spreads_evenly_when_a_second_host_joins() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let first = Disk::new(60).launch(false).await;
+        let second = Disk::new(61).launch(false).await;
+        let mut disk = private_owner_disk(62, &first);
+        let mut config = disk.config.active();
+        config.network.friends.push(second.peer().to_string());
+        disk.config =
+            Arc::new(RuntimeConfig::new(config, &disk.temp.path().join("config.toml")).unwrap());
+        let owner = disk.launch(false).await;
+        owner_pool(&owner, &first)
+            .await
+            .discover(first.peer())
+            .await
+            .unwrap();
+        let controller = file_controller(&owner).await;
+        let input = owner.disk.temp.path().join("only-host.bin");
+        let bytes = b"ALL_PIECES_ON_ONE_HOST_".repeat(256);
+        tokio::fs::write(&input, &bytes).await.unwrap();
+        let file = controller.upload_file(input).await.unwrap();
+
+        let small_bytes = b"SMALL_FILE_IN_A_PACK_".repeat(40);
+        let small_path = owner.disk.temp.path().join("small.txt");
+        tokio::fs::write(&small_path, &small_bytes).await.unwrap();
+        let mut builder = crate::controller::packs::PackBuilder::new(&controller)
+            .await
+            .unwrap();
+        builder
+            .append_path(&small_path, "small.txt".into())
+            .await
+            .unwrap();
+        let (mut source, record) = builder.seal(&controller).await.unwrap();
+        let (pack, small) = (record.id, record.member_ids[0]);
+        source.hand_off();
+        controller
+            .upload_pack_file(source.path().to_path_buf(), record)
+            .await
+            .unwrap();
+        let _ = source.settle().await;
+        drop(source);
+
+        let keys = [file, pack].map(|stored| crate::metadata::repair_policy::RepairKey {
+            file: stored,
+            version: owner
+                .db
+                .get_backup_intent(stored)
+                .unwrap()
+                .unwrap()
+                .file_version_id,
+            stripe: 0,
+        });
+        let pieces_on = |node: &Node, key: crate::metadata::repair_policy::RepairKey| {
+            let account = node.disk.identity.account().account_id();
+            owner
+                .db
+                .placements_for_chunk(key.file, key.version, 0)
+                .unwrap()
+                .into_iter()
+                .filter(|(journal, row)| {
+                    journal.state == crate::metadata::JournalState::Committed
+                        && row.state == crate::metadata::PlacementState::Committed
+                        && row.host.as_ref().is_some_and(|h| h.account_id == account)
+                })
+                .count()
+        };
+        let queued = || keys.map(|key| owner.db.repair_job(key).unwrap().is_some());
+        for key in keys {
+            assert_eq!((pieces_on(&first, key), pieces_on(&second, key)), (14, 0));
+        }
+
+        let sentinel = crate::sentinel::Sentinel::new(
+            owner.db.clone(),
+            owner.network.handle.clone(),
+            owner.disk.config.clone(),
+        )
+        .with_identity_bundle(owner.disk.identity.clone())
+        .with_placement_pool(controller.placement_clients())
+        .with_durability_monitor(controller.durability_monitor());
+        let now = crate::common::time::unix_timestamp().unwrap();
+        sentinel.run_small_swarm_rebalance(now).await;
+        assert_eq!(queued(), [false, false]);
+
+        owner_pool(&owner, &second)
+            .await
+            .discover(second.peer())
+            .await
+            .unwrap();
+        sentinel.run_small_swarm_rebalance(now).await;
+        assert_eq!(
+            queued(),
+            [true, true],
+            "a new private host must queue a rebalance"
+        );
+        for key in keys {
+            assert_eq!(
+                controller.repair_stripe(key).await.unwrap(),
+                crate::controller::repair::RepairOutcome::Repaired(7)
+            );
+            assert_eq!((pieces_on(&first, key), pieces_on(&second, key)), (7, 7));
+        }
+        assert_eq!(queued(), [false, false]);
+        for shown in [file, small] {
+            let health = owner.db.get_file_health(&shown).unwrap().unwrap();
+            assert_eq!(
+                health.min_chunk_shards as usize,
+                crate::config::TOTAL_SHARDS
+            );
+        }
+
+        // Evenly spread: nothing further is queued or moved.
+        sentinel.run_small_swarm_rebalance(now).await;
+        assert_eq!(queued(), [false, false]);
+
+        for (id, original) in [(file, bytes), (small, small_bytes)] {
+            let restored = owner.disk.temp.path().join(format!("{id}.restored"));
+            controller
+                .download_file(id, restored.clone())
+                .await
+                .unwrap();
+            assert_eq!(tokio::fs::read(&restored).await.unwrap(), original);
+        }
+
+        drop(controller);
+        owner.stop().await;
+        first.stop().await;
+        second.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sentinel_detects_reframed_inner_payload_bitrot_and_heals() {
     tokio::time::timeout(Duration::from_secs(180), async {

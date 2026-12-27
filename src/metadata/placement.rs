@@ -17,6 +17,18 @@ pub enum BackupPolicy {
     DegradedAlpha,
 }
 
+impl BackupPolicy {
+    /// Whether pieces of an intact backup should move to further hosts as they join.
+    pub fn rebalances_in(self, mode: crate::config::NetworkMode) -> bool {
+        use crate::config::NetworkMode;
+        match self {
+            Self::IndependentHosts => false,
+            Self::DegradedPrivate => mode == NetworkMode::FriendsOnly,
+            Self::DegradedAlpha => mode == NetworkMode::Open,
+        }
+    }
+}
+
 /// Fast O(1) source-file identity fingerprint for zero-pre-pass upload startup and resume.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceFingerprint {

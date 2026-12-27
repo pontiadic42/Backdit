@@ -53,3 +53,16 @@ fn intentional_small_swarm_policies_omit_repair_queued_copy_when_all_shards_inta
     assert!(!missing_shards.is_intentional_small_swarm());
     assert!(missing_shards.reason.contains("Sentinel repair is queued"));
 }
+
+#[test]
+fn backup_that_one_lost_host_would_destroy_says_so() {
+    let profile = crate::metadata::StripeProfile::default();
+    for policy in [BackupPolicy::DegradedPrivate, BackupPolicy::DegradedAlpha] {
+        let reason =
+            |hosts| DurabilityFacts::observed(1024, profile, policy, 14, 14, hosts, 100).reason;
+        assert!(reason(1).contains("on only 1 host. Losing one host would lose this backup"));
+        assert!(reason(1).contains("at least 2 more"));
+        assert!(reason(2).contains("on only 2 hosts. Losing one host would lose this backup"));
+        assert!(!reason(3).contains("Losing one host"));
+    }
+}

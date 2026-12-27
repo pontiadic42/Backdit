@@ -1283,7 +1283,7 @@ async fn degraded_alpha_diversity_rebalance_ignores_bootnodes_and_never_clamps_1
     db.finish_backup(&manifest, &transfer).unwrap();
 
     // 1. Connected zero-storage bootnodes (6 storage + 2 bootnodes = 8 > 6) must NOT trigger
-    //    `run_open_mesh_diversity_rebalance` when all storage peers already hold shards.
+    //    `run_small_swarm_rebalance` when all storage peers already hold shards.
     let mut connected_all: Vec<PeerId> = storage_hosts
         .iter()
         .map(|h| h.device_keypair().public().to_peer_id())
@@ -1317,7 +1317,7 @@ async fn degraded_alpha_diversity_rebalance_ignores_bootnodes_and_never_clamps_1
         .unwrap(),
     );
     let sentinel = Sentinel::new(Arc::clone(&db), NetworkHandle { cmd_tx }, cfg);
-    sentinel.run_open_mesh_diversity_rebalance(now).await;
+    sentinel.run_small_swarm_rebalance(now).await;
     mock_net.abort();
 
     let key = RepairKey {

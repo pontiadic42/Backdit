@@ -1,10 +1,11 @@
 use super::*;
+use crate::account::AccountId;
 use crate::controller::distribution::selection::{
     MAX_SHARDS_PER_ASN, MAX_SHARDS_PER_PUBLIC_SUBNET, SubnetPrefix, extract_subnet_prefixes,
 };
 use crate::network::NetworkError;
 use crate::network::protocol::RemoteError;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepairOutcome {
@@ -73,6 +74,36 @@ fn select_repair_shard_indices(
     let planned = sorted_failed[..target_count].to_vec();
     let remaining: HashSet<u16> = sorted_failed[target_count..].iter().copied().collect();
     (planned, remaining)
+}
+
+/// Plan which pieces of an intact stripe to move so that every host ends up holding as equal a
+/// share as possible. `held` is the current `(shard index, host)` of each piece; `candidates` are
+/// hosts that can take pieces. Returns `(shard index, position in candidates)` pairs. A host never
+/// both gives and receives, and no move leaves the receiver fuller than the giver.
+fn plan_even_spread(held: &[(u16, AccountId)], candidates: &[AccountId]) -> Vec<(u16, usize)> {
+    let mut pieces: BTreeMap<AccountId, Vec<u16>> = BTreeMap::new();
+    for &(shard_index, account) in held {
+        pieces.entry(account).or_default().push(shard_index);
+    }
+    let mut counts: Vec<usize> = candidates
+        .iter()
+        .map(|account| pieces.get(account).map_or(0, Vec::len))
+        .collect();
+    for account in candidates {
+        pieces.remove(account);
+    }
+    let mut moves = Vec::new();
+    // First candidate wins a tie, which keeps the economic ranking of the candidate list.
+    while let Some(emptiest) = (0..counts.len()).min_by_key(|&i| counts[i])
+        && let Some(fullest) = pieces.values_mut().max_by_key(|held| held.len())
+        && fullest.len() >= counts[emptiest] + 2
+        && let Some(shard_index) = fullest.pop()
+    {
+        counts[emptiest] += 1;
+        moves.push((shard_index, emptiest));
+    }
+    moves.sort_unstable();
+    moves
 }
 
 fn adjust_asn_counts(addrs: &[String], asn_counts: &mut HashMap<u32, usize>, delta: isize) {
@@ -369,15 +400,16 @@ impl Controller {
             }
         }
         let independent_verified = crate::metadata::independent_shard_hosts(&verified_graph);
-        let is_open_alpha_rebalance = verified_count >= TOTAL_SHARDS
+        let is_small_swarm_rebalance = verified_count >= TOTAL_SHARDS
             && independent_verified < TOTAL_SHARDS
-            && backup.policy == BackupPolicy::DegradedAlpha
-            && self.config.active().network.mode == crate::config::NetworkMode::Open;
+            && backup
+                .policy
+                .rebalances_in(self.config.active().network.mode);
         let has_draining_shards = !draining_indices.is_empty();
         let at_target = verified_count >= TOTAL_SHARDS
             && (backup.policy != BackupPolicy::IndependentHosts
                 || independent_verified >= TOTAL_SHARDS)
-            && !is_open_alpha_rebalance
+            && !is_small_swarm_rebalance
             && !has_draining_shards;
 
         // Record the assessment sweep in metadata and update peer stats from probes
@@ -459,7 +491,7 @@ impl Controller {
             });
         }
 
-        // 2. Identify missing shards (or duplicate-host shards during Open-mode alpha diversity
+        // 2. Identify missing shards (or duplicate-host shards during a small-swarm diversity
         // rebalance) and select replacement hosts.
         let mut failed_indices: HashSet<u16> = observations
             .iter()
@@ -474,7 +506,7 @@ impl Controller {
 
         if failed_indices.is_empty() && has_draining_shards {
             failed_indices.extend(draining_indices.iter().copied());
-        } else if failed_indices.is_empty() && is_open_alpha_rebalance {
+        } else if failed_indices.is_empty() && is_small_swarm_rebalance {
             let mut seen_accounts = HashSet::new();
             for row in &committed_rows {
                 if let Some(host) = &row.host
@@ -507,13 +539,34 @@ impl Controller {
             }
         }
 
+        let rebalancing = is_small_swarm_rebalance && !has_draining_shards;
+        let held: Vec<(u16, AccountId)> = committed_rows
+            .iter()
+            .filter_map(|r| r.host.as_ref().map(|h| (r.shard_index, h.account_id)))
+            .collect();
+        // A rebalance may add pieces to hosts that hold clearly fewer than the fullest one.
+        let excluded_accounts: HashSet<_> = if rebalancing {
+            let mut counts: HashMap<AccountId, usize> = HashMap::new();
+            for (_, account) in &held {
+                *counts.entry(*account).or_insert(0) += 1;
+            }
+            let fullest = counts.values().copied().max().unwrap_or(0);
+            counts
+                .into_iter()
+                .filter(|(_, count)| count + 2 > fullest)
+                .map(|(account, _)| account)
+                .collect()
+        } else {
+            current_host_accounts.clone()
+        };
+
         let mut repair_pool = Vec::new();
         let enforce_distinct =
-            backup.policy == BackupPolicy::IndependentHosts || is_open_alpha_rebalance;
+            backup.policy == BackupPolicy::IndependentHosts || is_small_swarm_rebalance;
         let mut candidate_hosts = self
             .select_candidate_hosts_with_subnets(
                 backup.owner_account_id,
-                &current_host_accounts,
+                &excluded_accounts,
                 enforce_distinct,
                 failed_indices.len(),
                 Some(&surviving_subnet_counts),
@@ -537,7 +590,7 @@ impl Controller {
                     RemoteError::InsufficientCredit,
                 )));
             }
-            if is_open_alpha_rebalance {
+            if is_small_swarm_rebalance {
                 return Ok(RepairOutcome::AlreadyHealthy);
             }
             return Err(ControllerError::InsufficientPeers {
@@ -546,12 +599,28 @@ impl Controller {
             });
         }
 
-        let (planned_indices, remaining_failed_indices) =
-            select_repair_shard_indices(&failed_indices, candidate_hosts.len());
+        let (assignments, remaining_failed_indices) = if rebalancing {
+            let accounts: Vec<_> = candidate_hosts.iter().map(|ep| ep.account).collect();
+            let moves = plan_even_spread(&held, &accounts);
+            if moves.is_empty() {
+                return Ok(RepairOutcome::AlreadyHealthy);
+            }
+            failed_indices = moves.iter().map(|(shard_index, _)| *shard_index).collect();
+            let assignments = moves
+                .into_iter()
+                .map(|(shard_index, host)| (shard_index, candidate_hosts[host]))
+                .collect();
+            (assignments, HashSet::new())
+        } else {
+            let (planned, remaining) =
+                select_repair_shard_indices(&failed_indices, candidate_hosts.len());
+            let assignments: Vec<_> = planned.into_iter().zip(candidate_hosts).collect();
+            (assignments, remaining)
+        };
         if !remaining_failed_indices.is_empty() {
             tracing::info!(
                 ?key,
-                repairing = planned_indices.len(),
+                repairing = assignments.len(),
                 missing = failed_indices.len(),
                 remaining = remaining_failed_indices.len(),
                 "Partial stripe repair: healing available replacement hosts now and keeping remaining missing shards queued"
@@ -561,15 +630,8 @@ impl Controller {
         // Build replacement items for the repair plan
         let plan_now = crate::common::time::unix_timestamp()?;
         let mut replacements = Vec::new();
-        let mut host_iter = candidate_hosts.into_iter();
 
-        for &shard_index in &planned_indices {
-            let host_ep = host_iter
-                .next()
-                .ok_or_else(|| ControllerError::InsufficientPeers {
-                    needed: failed_indices.len(),
-                    have: replacements.len(),
-                })?;
+        for (shard_index, host_ep) in assignments {
             let addresses = self
                 .network
                 .placement_addresses(host_ep.peer)
@@ -744,7 +806,7 @@ impl Controller {
         let mut rejected_peers: HashSet<libp2p::PeerId> = HashSet::new();
         let mut refreshed_pool = false;
         let enforce_distinct =
-            backup.policy == BackupPolicy::IndependentHosts || is_open_alpha_rebalance;
+            backup.policy == BackupPolicy::IndependentHosts || is_small_swarm_rebalance;
         let enforce_asn_hard_cap = enforce_distinct
             && self.config.active().network.mode == crate::config::NetworkMode::Open;
         let mut active_plan = active_plan;
@@ -1175,6 +1237,13 @@ impl Controller {
         }
 
         if let Some(err) = fatal_err {
+            // Every piece is still intact, so a host that cannot take its share is not a failed
+            // repair. Finishing here also drops the plan, which must not outlive this attempt and
+            // hold up a real repair.
+            if rebalancing && is_remote_repair_failure(&err) {
+                tracing::info!(?key, moved = published_count, error = %err, "Stopped spreading pieces early");
+                return Ok(RepairOutcome::AlreadyHealthy);
+            }
             return Err(err);
         }
 
@@ -1197,8 +1266,56 @@ impl Controller {
 
 #[cfg(test)]
 mod tests {
-    use super::select_repair_shard_indices;
-    use std::collections::HashSet;
+    use super::{plan_even_spread, select_repair_shard_indices};
+    use crate::account::AccountId;
+    use std::collections::{BTreeMap, HashSet};
+
+    fn account(seed: u8) -> AccountId {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        AccountId::from_public_key(key.verifying_key().to_bytes()).unwrap()
+    }
+
+    /// Pieces per host, fullest first, after spreading `before` (pieces on hosts 1, 2, ...) over
+    /// `candidates`.
+    fn spread(before: &[usize], candidates: &[u8]) -> Vec<usize> {
+        let mut held = Vec::new();
+        for (host, &count) in before.iter().enumerate() {
+            for _ in 0..count {
+                held.push((held.len() as u16, account(host as u8 + 1)));
+            }
+        }
+        let accounts: Vec<_> = candidates.iter().map(|&seed| account(seed)).collect();
+        let mut owners: BTreeMap<u16, AccountId> = held.iter().copied().collect();
+        let givers: HashSet<_> = plan_even_spread(&held, &accounts)
+            .into_iter()
+            .map(|(shard, host)| owners.insert(shard, accounts[host]).unwrap())
+            .collect();
+        assert!(accounts.iter().all(|host| !givers.contains(host)));
+        assert_eq!(owners.len(), held.len());
+        let last = before
+            .len()
+            .max(candidates.iter().max().map_or(0, |&s| s as usize));
+        let mut counts: Vec<_> = (1..=last as u8)
+            .map(|seed| owners.values().filter(|o| **o == account(seed)).count())
+            .collect();
+        counts.sort_unstable_by(|a, b| b.cmp(a));
+        counts
+    }
+
+    #[test]
+    fn rebalance_gives_every_host_an_equal_share() {
+        assert_eq!(spread(&[14], &[2]), [7, 7]);
+        assert_eq!(spread(&[14], &[2, 3]), [5, 5, 4]);
+        assert_eq!(spread(&[7, 7], &[3]), [5, 5, 4]);
+        // A host that only ever got one piece is topped up without a new host joining.
+        assert_eq!(spread(&[13, 1], &[2]), [7, 7]);
+        assert_eq!(spread(&[9, 5], &[2, 3]), [5, 5, 4]);
+        // Nothing to gain: no candidate, or already as even as it gets.
+        assert_eq!(spread(&[14], &[]), [14]);
+        assert_eq!(spread(&[5, 5, 4], &[3]), [5, 5, 4]);
+        let thirteen_more: Vec<u8> = (2..=14).collect();
+        assert_eq!(spread(&[14], &thirteen_more), [1; 14]);
+    }
 
     #[test]
     fn partial_repair_selects_min_of_missing_and_available_candidates() {
