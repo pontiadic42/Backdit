@@ -143,10 +143,14 @@ pub fn run_recovery(action: RecoveryAction) -> Result<()> {
 }
 
 fn run_accept_partial(data_dir: Option<PathBuf>) -> Result<()> {
-    let config = BackditConfig::load().unwrap_or_default();
+    let config = match BackditConfig::load() {
+        Ok(config) => config,
+        Err(backdit::config::ConfigError::NotFound { .. }) => BackditConfig::default(),
+        Err(error) => return Err(error).context("Failed to read config.toml"),
+    };
     let resolved_data_dir = match data_dir {
         Some(p) => p,
-        None => paths::try_data_dir().context("Failed to determine data directory")?,
+        None => config.storage.data_dir.clone(),
     };
     let db_path = resolved_data_dir.join("metadata.redb");
     if !db_path.exists() {
