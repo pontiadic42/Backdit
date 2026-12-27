@@ -56,6 +56,18 @@ pub enum RecoveryError {
         "Insufficient storage credit or eligible hosts for recovery metadata ({available}/{needed} hosts)"
     )]
     InsufficientCreditOrHosts { available: usize, needed: usize },
+    #[error(
+        "{unreadable} of {total} recovery index part(s) could not be read ({reason}). Try again when more of your hosts are online, or pass --allow-partial-recovery to restore the readable parts"
+    )]
+    SegmentsUnreadable {
+        unreadable: usize,
+        total: usize,
+        reason: String,
+    },
+    #[error(
+        "Not publishing the recovery index: this catalog was restored without {0} unreadable part(s) and would replace the complete index. Run `backdit recovery restore` again for a full restore, or `backdit recovery accept-partial` to keep this catalog"
+    )]
+    PartialCatalog(u32),
     #[error("Capsule sequence rejected: {0}")]
     StaleSequence(String),
     #[error("Invalid backup format: {0}")]

@@ -91,6 +91,19 @@ pub enum RecoveryAction {
         /// When omitted, inherits the active config/environment switch.
         #[arg(long, num_args = 0..=1, default_missing_value = "true")]
         allow_degraded_hosts: Option<bool>,
+
+        /// Restore what is readable if some parts of the recovery index stay unreadable.
+        /// The result is incomplete, so it is not published over the complete index on the network
+        #[arg(long, default_value_t = false)]
+        allow_partial_recovery: bool,
+    },
+
+    /// Keep a partially restored catalog and publish it as the new recovery index.
+    /// The parts that could not be read are given up for good
+    AcceptPartial {
+        /// Optional metadata data directory override
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
     },
 }
 
@@ -110,6 +123,7 @@ pub fn run_recovery(action: RecoveryAction) -> Result<()> {
             min_sequence,
             allow_stale_capsule,
             allow_degraded_hosts,
+            allow_partial_recovery,
         } => run_restore(
             mnemonic,
             mnemonic_file,
@@ -122,8 +136,39 @@ pub fn run_recovery(action: RecoveryAction) -> Result<()> {
             min_sequence,
             allow_stale_capsule,
             allow_degraded_hosts,
+            allow_partial_recovery,
         ),
+        RecoveryAction::AcceptPartial { data_dir } => run_accept_partial(data_dir),
     }
+}
+
+fn run_accept_partial(data_dir: Option<PathBuf>) -> Result<()> {
+    let config = BackditConfig::load().unwrap_or_default();
+    let resolved_data_dir = match data_dir {
+        Some(p) => p,
+        None => paths::try_data_dir().context("Failed to determine data directory")?,
+    };
+    let db_path = resolved_data_dir.join("metadata.redb");
+    if !db_path.exists() {
+        bail!("Metadata database not found at {}", db_path.display());
+    }
+    let db = MetadataDb::open(&db_path, &config.metadata).map_err(|e| {
+        super::helpers::map_db_lock_error(
+            anyhow::Error::new(e).context("Failed to open metadata database"),
+            false,
+        )
+    })?;
+    let missing = db.missing_recovery_parts()?;
+    if missing == 0 {
+        println!("This catalog is complete. Nothing to accept.");
+        return Ok(());
+    }
+    db.set_capsule_dirty(true)?;
+    db.set_missing_recovery_parts(0)?;
+    println!(
+        "Accepted the catalog without {missing} unreadable part(s). It will be published as the new recovery index when the daemon next connects."
+    );
+    Ok(())
 }
 
 fn run_checkpoint(data_dir: Option<PathBuf>, json_output: bool) -> Result<()> {
@@ -346,6 +391,7 @@ fn run_restore(
     min_sequence: Option<u64>,
     allow_stale_capsule: bool,
     allow_degraded_hosts_flag: Option<bool>,
+    allow_partial: bool,
 ) -> Result<()> {
     let parsed_checkpoint = match checkpoint_str {
         Some(raw) => Some(RecoveryCheckpoint::parse(&raw).context(
@@ -459,6 +505,7 @@ fn run_restore(
     let restore_options = RecoveryRestoreOptions {
         allow_stale: allow_stale_capsule,
         allow_degraded_hosts,
+        allow_partial,
         min_sequence_floor: combined_min_floor,
         checkpoint: parsed_checkpoint,
     };
@@ -483,6 +530,8 @@ fn run_restore(
         let _ = network.task.await;
         res
     });
+
+    let missing_parts = staging_db.missing_recovery_parts();
 
     // Release the redb file handle before cleaning up or renaming `staging_db_path`.
     drop(staging_db);
@@ -553,7 +602,20 @@ fn run_restore(
         db_path = %db_path.display(),
         "Disaster recovery successfully restored clean machine from capsule"
     );
-    println!("Disaster recovery successfully completed!");
+    let missing_parts = missing_parts.context("Failed to read the restored catalog state")?;
+    if missing_parts == 0 {
+        println!("Disaster recovery successfully completed!");
+    } else {
+        eprintln!(
+            "WARNING: Partial recovery. {missing_parts} part(s) of the recovery index could not be read, so some files are missing, listed without their data, or out of date."
+        );
+        eprintln!(
+            "Copy what you need, then run `backdit recovery restore` again when more of your hosts are online. A new restore replaces this catalog, including anything backed up since."
+        );
+        eprintln!(
+            "Until then this node does not update your recovery index. To give up on the missing parts, stop the daemon and run `backdit recovery accept-partial`."
+        );
+    }
     println!("Capsule sequence: {}", header.sequence);
     println!("Ciphertext size: {} bytes", header.ciphertext_len);
     println!("Database atomically hydrated at: {}", db_path.display());
