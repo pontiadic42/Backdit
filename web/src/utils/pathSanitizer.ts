@@ -34,3 +34,19 @@ export function isSafeRelativePath(path: string): boolean {
   }
   return true;
 }
+
+/**
+ * Name to save a download under. The plain `filename="..."` of a Content-Disposition header is
+ * ASCII only, with every other character replaced, so prefer the exact `filename*` form.
+ */
+export function downloadFilename(contentDisposition: string | null, knownName: string): string {
+  const encoded = /filename\*=UTF-8''([^;\s]+)/i.exec(contentDisposition ?? '')?.[1];
+  if (encoded) {
+    try {
+      return sanitizeFilename(decodeURIComponent(encoded));
+    } catch {
+      // Malformed escape sequence: the known name is still exact.
+    }
+  }
+  return sanitizeFilename(knownName);
+}
