@@ -10,7 +10,7 @@ pub async fn build_hosted_store(
     workers: backdit::workers::WorkerSet,
 ) -> anyhow::Result<backdit::storage::HostedObjectStore> {
     let root = config.active().storage.chunks_dir.join("hosted");
-    Ok(backdit::storage::HostedObjectStore::open(root, config, workers).await?)
+    Ok(backdit::storage::HostedObjectStore::open_or_offline(root, config, workers).await?)
 }
 
 /// Owned cache is under the account data root, never the offered hosted root.

@@ -72,7 +72,7 @@ impl HostService {
                 ..
             } => {
                 let full_cfg = self.objects.config().active();
-                if full_cfg.storage.is_zero_storage(full_cfg.network.profile) {
+                if self.is_zero_storage() || self.objects.is_offline() {
                     let code =
                         if full_cfg.network.profile == crate::config::NetworkProfile::Bootstrap {
                             RemoteError::BootstrapOnly
@@ -603,7 +603,7 @@ impl HostService {
             }
             RequestOperation::StoreCapsule { locator, length } => {
                 let full_cfg = self.objects.config().active();
-                if full_cfg.storage.is_zero_storage(full_cfg.network.profile) {
+                if self.is_zero_storage() || self.objects.is_offline() {
                     let code =
                         if full_cfg.network.profile == crate::config::NetworkProfile::Bootstrap {
                             RemoteError::BootstrapOnly
