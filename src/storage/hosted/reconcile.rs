@@ -142,12 +142,20 @@ pub(super) fn read_object(
     File::open(path)?
         .take(codec.stored_size((MAX_SEALED_BYTES + HEADER_BYTES) as u64) + 1)
         .read_to_end(&mut bytes)?;
+    parse_object(id, bytes, codec).map(Some)
+}
+/// Verify the stored bytes of one object in full.
+pub(super) fn parse_object(
+    id: PlacementId,
+    bytes: Vec<u8>,
+    codec: &crate::storage::outer::DiskCodec,
+) -> Result<SealedHostedObject, HostedStorageError> {
     let frame = codec.decode(id, bytes)?;
     let object = SealedHostedObject::decode(&frame)?;
     if object.placement_id != id {
         return Err(HostedStorageError::InvalidObject("placement/path mismatch"));
     }
-    Ok(Some(object))
+    Ok(object)
 }
 pub(super) fn reconcile(
     root: &Path,

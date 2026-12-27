@@ -858,7 +858,8 @@ pub(super) fn object_error(error: HostedStorageError) -> io::Error {
         HostedStorageError::QuotaExceeded => {
             io::Error::new(io::ErrorKind::QuotaExceeded, "Configured quota exceeded")
         }
-        HostedStorageError::DiskFull => {
+        // Partners need the same answer either way: this drive cannot take the piece.
+        HostedStorageError::DiskFull | HostedStorageError::DriveUnreliable => {
             io::Error::new(io::ErrorKind::StorageFull, "Physical disk full")
         }
         HostedStorageError::Conflict => {
