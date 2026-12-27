@@ -33,6 +33,10 @@ export function FileManager() {
     const [deleting, setDeleting] = useState(false);
     const [deletingId, setDeletingId] = useState<string | null>(null);
 
+    // The file whose details are open right now. A check or repair can take a minute, and by the
+    // time it ends another file may be open: never show, or offer to delete, the wrong one.
+    const openFileId = useRef<string | null>(null);
+
     const completedClearTimers = useRef<Record<string, number>>({});
 
     const [selectedFiles, setSelectedFiles] = useState<Record<string, DownloadTarget>>({});
@@ -83,7 +87,7 @@ export function FileManager() {
                 overwrite: restoreOverwrite,
             });
             const notice = `${res.message} -> ${res.destination_path}`;
-            if (inspectedFile?.id === target.id) {
+            if (openFileId.current === target.id) {
                 setDrawerNotice(notice);
             } else {
                 setTableNotice(notice);
@@ -92,7 +96,7 @@ export function FileManager() {
             const norm = normalizeApiError(err);
             const cls = classifyErrorOrigin(norm);
             const msg = `${cls.label}: ${norm.message}`;
-            if (inspectedFile?.id === target.id) {
+            if (openFileId.current === target.id) {
                 setDrawerError(msg);
             } else {
                 setError(msg);
@@ -135,6 +139,7 @@ export function FileManager() {
     }, [searchInput]);
 
     const openInspector = (file: FileInfo) => {
+        openFileId.current = file.id;
         setInspectedFile(file);
         setConfirmDelete(false);
         setDrawerNotice(null);
@@ -144,6 +149,7 @@ export function FileManager() {
     };
 
     const closeInspector = () => {
+        openFileId.current = null;
         setInspectedFile(null);
         setConfirmDelete(false);
         setDrawerError(null);
@@ -188,14 +194,14 @@ export function FileManager() {
         setDrawerError(null);
         try {
             await api.deleteFile(id);
-            if (inspectedFile?.id === id) {
+            if (openFileId.current === id) {
                 closeInspector();
             }
             await fetchFiles();
         } catch (err) {
             const norm = normalizeApiError(err);
             const cls = classifyErrorOrigin(norm);
-            if (inspectedFile?.id === id) {
+            if (openFileId.current === id) {
                 setDrawerError(`${cls.label}: ${norm.message}`);
             } else {
                 setError(`${cls.label}: ${norm.message}`);
@@ -222,19 +228,18 @@ export function FileManager() {
         setAuditingFileId(fileId);
         setError(null);
         setTableNotice(null);
-        const inDrawer = inspectedFile?.id === fileId;
-        if (inDrawer) {
+        if (openFileId.current === fileId) {
             setDrawerError(null);
             setDrawerNotice(null);
         }
         try {
             const res = await api.auditFile(fileId);
             const summary = `Audit finished${fileName ? ` for ${fileName}` : ''}: ${res.placements_passed}/${res.placements_audited} placements passed (${res.placements_failed} failed).`;
-            if (inDrawer) {
+            if (openFileId.current === fileId) {
                 setLastAuditResult(res);
                 setDrawerNotice(summary);
                 const fresh = await api.getFile(fileId);
-                setInspectedFile(fresh);
+                setInspectedFile((prev) => (prev?.id === fileId ? fresh : prev));
             } else {
                 setTableNotice(summary);
             }
@@ -243,7 +248,7 @@ export function FileManager() {
             const norm = normalizeApiError(err);
             const cls = classifyErrorOrigin(norm);
             const msg = `${cls.label}: ${norm.message}`;
-            if (inDrawer) {
+            if (openFileId.current === fileId) {
                 setDrawerError(msg);
             } else {
                 setError(msg);
@@ -259,17 +264,23 @@ export function FileManager() {
         setDrawerNotice(null);
         try {
             const res = await api.repairFile(fileId);
+            if (openFileId.current !== fileId) {
+                setTableNotice('The repair has ended. Open the details of the file to see its state.');
+                await fetchFiles();
+                return;
+            }
             setLastRepairResult(res);
             setDrawerNotice(
                 `Repair complete: ${res.chunks_repaired} chunk(s) repaired, ${res.shards_regenerated} shards regenerated across ${res.new_peer_assignments} new peer assignment(s).`
             );
             const fresh = await api.getFile(fileId);
-            setInspectedFile(fresh);
+            setInspectedFile((prev) => (prev?.id === fileId ? fresh : prev));
             await fetchFiles();
         } catch (err) {
             const norm = normalizeApiError(err);
             const cls = classifyErrorOrigin(norm);
-            setDrawerError(`${cls.label}: ${norm.message}`);
+            const show = openFileId.current === fileId ? setDrawerError : setError;
+            show(`${cls.label}: ${norm.message}`);
         } finally {
             setRepairBusy(false);
         }
