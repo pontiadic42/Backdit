@@ -10,6 +10,7 @@ mod transport_chunked_api;
 mod transport_handshake;
 mod transport_headroom;
 mod transport_ipv6_hygiene;
+mod transport_pack_repair;
 mod transport_placement_routing;
 mod transport_recovery_journal;
 mod transport_recovery_packs;

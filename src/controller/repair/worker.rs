@@ -1,8 +1,17 @@
 use super::*;
 
 impl Controller {
+    /// Whether originals on this computer may be able to rebuild this backup.
+    pub(super) async fn may_have_local_source(
+        &self,
+        manifest: &crate::metadata::FileManifest,
+    ) -> bool {
+        manifest.storage == crate::metadata::FileStorage::PackData
+            || self.local_source_path(manifest).await.is_some()
+    }
+
     /// Path of the original file, when this backup was made directly from one.
-    pub(super) async fn local_source_path(
+    async fn local_source_path(
         &self,
         manifest: &crate::metadata::FileManifest,
     ) -> Option<std::path::PathBuf> {
@@ -16,7 +25,7 @@ impl Controller {
             .flatten()
     }
 
-    /// Rebuild all pieces of a stripe from the original file. Returns `None` unless every
+    /// Rebuild all pieces of a stripe from the original file, or files for a pack. Returns `None` unless every
     /// piece matches the hash recorded at upload.
     pub(super) async fn encode_stripe_from_local_source(
         &self,
@@ -24,6 +33,9 @@ impl Controller {
         backup: &crate::metadata::BackupIntent,
         stripe_idx: u32,
     ) -> Option<Vec<vault::Shard>> {
+        if manifest.storage == crate::metadata::FileStorage::PackData {
+            return self.encode_pack_from_originals(manifest, backup).await;
+        }
         let local_path = self.local_source_path(manifest).await?;
         let file_id = manifest.id;
         let expected_hashes = self
