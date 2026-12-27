@@ -260,12 +260,12 @@ async fn run_owned_node_with_tray(
             }
         });
     }
+    // Before anything can publish.
+    watch_for_lost_database(&runtime_config, &bundle, &db, &cancel, &mut tasks)?;
     let gc = GarbageCollector::new(db.clone(), hosted_store.clone());
     let gc_cancel = cancel.clone();
     tasks.spawn(gc.run_with_cancellation(gc_cancel));
 
-    // Before anything can publish.
-    watch_for_lost_database(&runtime_config, &bundle, &db, &cancel, &mut tasks)?;
     let sentinel = Sentinel::new(db.clone(), handle.clone(), runtime_config.clone())
         .with_identity_bundle(bundle.clone())
         .with_placement_pool(controller.placement_clients())
