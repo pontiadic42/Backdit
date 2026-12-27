@@ -389,6 +389,9 @@ pub struct LocalUploadResponse {
     pub path: String,
     pub queued_files: usize,
     pub message: String,
+    /// Transfer that will track the upload. Only set for a single file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transfer_id: Option<String>,
 }
 
 /// Request to restore a backed-up file directly to a local directory on the daemon host.
