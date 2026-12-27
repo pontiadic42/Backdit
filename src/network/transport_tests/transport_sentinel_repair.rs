@@ -307,6 +307,54 @@ async fn sentinel_risk_audits_penalize_and_enqueue_repair_on_missing_or_corrupt_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audit_sweep_continues_with_unchecked_pieces_after_a_restart() {
+    use crate::controller::placements::OwnerTransfers;
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let host = Disk::new(165).launch(false).await;
+        let owner = Disk::new(166).launch(false).await;
+        let pool = owner_pool(&owner, &host).await;
+        let transfers = OwnerTransfers::new(
+            owner.disk.identity.clone(),
+            owner.db.clone(),
+            pool.clone(),
+            owner.workers.clone(),
+        );
+        const PIECES: usize = 16;
+        for n in 0..PIECES {
+            let bytes: Arc<[u8]> = Arc::from(format!("PIECE_{n}_").repeat(64).into_bytes());
+            let journal = transfers
+                .prepare_store(owner_intent(&host, &bytes))
+                .await
+                .unwrap();
+            transfers.apply_store(journal, bytes).await.unwrap();
+        }
+
+        // Every round is a restarted node. A new host gets 5 checks per round: the 4 pieces
+        // that waited longest plus 1 at random.
+        let start = crate::common::time::unix_timestamp().unwrap();
+        for round in 0..4u64 {
+            crate::sentinel::Sentinel::new(
+                owner.db.clone(),
+                owner.network.handle.clone(),
+                owner.disk.config.clone(),
+            )
+            .with_identity_bundle(owner.disk.identity.clone())
+            .with_placement_pool(pool.clone())
+            .run_risk_based_audits(start + round * 5 * 3600)
+            .await;
+        }
+        assert_eq!(owner.db.placement_audit_times().unwrap().len(), PIECES);
+
+        drop(transfers);
+        owner.stop().await;
+        host.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_source_repair_avoids_wan_fetch_and_falls_back_when_modified() {
     tokio::time::timeout(Duration::from_secs(180), async {
         // Launch 16 hosts so we have 14 initial hosts + 2 fresh replacement hosts.
