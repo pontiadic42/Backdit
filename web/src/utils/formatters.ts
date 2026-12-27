@@ -4,6 +4,7 @@
  */
 // @ts-expect-error - CommonJS runtime module import
 import formattersCjs from './formatters.cjs';
+import type { RepairFileResult } from '../hooks/apiClient/types';
 
 export interface LedgerLike {
   bytes_hosted_for_peer: number;
@@ -23,3 +24,7 @@ export const formatAgeSeconds: (nowSeconds: number, timestampSeconds: number) =>
 
 export const computeLedgerGibHours: (ledger: LedgerLike, nowSeconds: number) => number =
   formattersCjs.computeLedgerGibHours;
+
+export const describeRepairResult: (
+  result: RepairFileResult
+) => { complete: boolean; message: string } = formattersCjs.describeRepairResult;

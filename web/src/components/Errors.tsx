@@ -10,6 +10,7 @@ import {
   getErrorOriginBadgeClass,
   normalizeApiError,
 } from '../utils/errors';
+import { describeRepairResult } from '../utils/formatters';
 import { formatBytes } from '../utils/transferMath';
 import { resolveErrorsPageState } from '../utils/settingsState';
 
@@ -188,9 +189,7 @@ export function Errors() {
     setActionNotice(null);
     try {
       const res = await api.repairFile(fileId);
-      setActionNotice(
-        `Repaired ${fileName}: regenerated ${res.shards_regenerated} shard(s) across ${res.chunks_repaired} chunk(s).`
-      );
+      setActionNotice(`${fileName}: ${describeRepairResult(res).message}`);
       await fetchAll();
     } catch (err) {
       setActionNotice(err instanceof Error ? err.message : `Repair failed for ${fileName}`);
