@@ -532,3 +532,55 @@ async fn hosting_drive_missing_at_startup_answers_evicted_but_one_missing_piece_
         );
     }
 }
+
+// Windows cannot rename a folder while the store holds its lock file open.
+#[cfg(unix)]
+#[tokio::test]
+async fn hosting_drive_mounted_after_startup_never_hides_new_pieces() {
+    let mut f = Fixture::new().await;
+    let token = session(&f.service, &f.owner).await;
+    let id = crate::metadata::PlacementId::random();
+    stored(store(&f, token, id, b"piece on a drive that mounts late").await);
+
+    // The node starts first and finds only the empty mount point.
+    let mounted = f.temp.path().join("hosted");
+    let drive = f.temp.path().join("drive");
+    std::fs::rename(&mounted, &drive).unwrap();
+    f.restart().await;
+    let token = session(&f.service, &f.owner).await;
+    let early = crate::metadata::PlacementId::random();
+    assert_error(
+        store(&f, token, early, b"the drive would hide this").await,
+        RemoteError::QuotaExceeded,
+    );
+
+    // Once the drive is there, its pieces are served, but its inventory is unknown.
+    std::fs::rename(&mounted, f.temp.path().join("mount-point")).unwrap();
+    std::fs::rename(&drive, &mounted).unwrap();
+    assert!(matches!(
+        operation(&f.service, &f.owner, token, audit_of(id))
+            .await
+            .control
+            .body,
+        ResponseOperation::Audit { .. }
+    ));
+    assert_error(
+        store(&f, token, early, b"the inventory is unknown").await,
+        RemoteError::QuotaExceeded,
+    );
+    f.restart().await;
+    let token = session(&f.service, &f.owner).await;
+    stored(store(&f, token, early, b"stored on the drive").await);
+
+    // A drive that stays away for a day was replaced, and hosting starts again.
+    std::fs::rename(&mounted, &drive).unwrap();
+    let day_ago = current_time().unwrap() - 24 * 60 * 60;
+    f.service
+        .metadata
+        .track_lost_hosting_drive(true, day_ago)
+        .unwrap();
+    f.restart().await;
+    let token = session(&f.service, &f.owner).await;
+    let fresh = crate::metadata::PlacementId::random();
+    stored(store(&f, token, fresh, b"first piece on the new drive").await);
+}
