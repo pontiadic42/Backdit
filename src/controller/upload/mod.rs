@@ -619,6 +619,10 @@ impl Controller {
     ) -> Result<Uuid, ControllerError> {
         let mut backup = backup.clone();
         let mut file = tokio::fs::File::open(path).await?;
+        let (file_id, version_id) = (backup.file_id, backup.file_version_id);
+        let fingerprint = self
+            .metadata_work(move |db| db.get_backup_source_fingerprint(file_id, version_id))
+            .await?;
         let cpu = PlacementCpu::with_workers(self.workers.clone());
         let mut chunk = transfer.chunks_completed.min(transfer.total_chunks);
         let resume_offset = (chunk as u64)
@@ -664,6 +668,16 @@ impl Controller {
                     break;
                 }
                 length += count;
+            }
+            // A same-size rewrite would otherwise mix old and new stripes in one backup.
+            if let Some(expected) = &fingerprint {
+                let meta = file.metadata().await?;
+                if meta.len() != expected.size
+                    || crate::metadata::SourceFingerprint::modified_unix_nanos(&meta)
+                        != expected.modified_unix_nanos
+                {
+                    return Err(ControllerError::FileModified);
+                }
             }
             if length == 0 {
                 break;
