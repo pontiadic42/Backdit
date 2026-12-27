@@ -154,6 +154,35 @@ impl OwnedShardStore {
             .await
             .map_err(io::Error::other)?
     }
+    /// Delete cached shards written at least `min_age` ago. Returns `(files, bytes)` removed.
+    /// These are copies of shards that remote hosts hold, so a later restore fetches them again.
+    pub async fn remove_shards_older_than(&self, min_age: Duration) -> io::Result<(usize, u64)> {
+        let inner = self.inner.clone();
+        self.workers
+            .spawn_blocking(move || {
+                let cutoff = SystemTime::now()
+                    .checked_sub(min_age)
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                let entries = {
+                    let _serial = inner.serial.lock().unwrap_or_else(|e| e.into_inner());
+                    inventory(&inner.root)?
+                };
+                let (mut files, mut bytes) = (0, 0_u64);
+                for (hash, size) in entries {
+                    // Lock per file, so a large cleanup does not hold up a running restore.
+                    let _serial = inner.serial.lock().unwrap_or_else(|e| e.into_inner());
+                    let path = shard_path(&inner.root, &hash);
+                    if fs::symlink_metadata(&path)?.modified()? <= cutoff {
+                        fs::remove_file(&path)?;
+                        files += 1;
+                        bytes = bytes.saturating_add(size);
+                    }
+                }
+                Ok((files, bytes))
+            })
+            .await
+            .map_err(io::Error::other)?
+    }
     /// Startup/maintenance cleanup, serialized with writes. No arbitrary names.
     pub async fn cleanup_stale_temp_files(&self, min_age: Duration) -> io::Result<usize> {
         let inner = self.inner.clone();
@@ -376,6 +405,36 @@ mod tests {
         assert!(store.get(&hash).await.is_err());
         assert!(store.delete(&hash).await.unwrap());
         assert!(!store.delete(&hash).await.unwrap());
+    }
+    #[tokio::test]
+    async fn only_shards_past_the_age_limit_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let workers = WorkerSet::new(CancellationToken::new());
+        let store = OwnedShardStore::open(dir.path().join("owned"), workers)
+            .await
+            .unwrap();
+        let (old, recent) = (b"restored last month", b"restored today");
+        let old_hash: [u8; 32] = Sha256::digest(old).into();
+        let recent_hash: [u8; 32] = Sha256::digest(recent).into();
+        store.put(&old_hash, old).await.unwrap();
+        store.put(&recent_hash, recent).await.unwrap();
+        let day = Duration::from_secs(24 * 60 * 60);
+        File::options()
+            .write(true)
+            .open(shard_path(store.root(), &old_hash))
+            .unwrap()
+            .set_modified(SystemTime::now() - 30 * day)
+            .unwrap();
+
+        assert_eq!(
+            store.remove_shards_older_than(7 * day).await.unwrap(),
+            (1, old.len() as u64)
+        );
+        assert!(!store.exists(&old_hash));
+        assert_eq!(
+            store.get(&recent_hash).await.unwrap().as_deref(),
+            Some(recent.as_slice())
+        );
     }
     #[tokio::test]
     async fn owned_root_lock_and_interrupted_temp_cleanup_are_explicit() {

@@ -326,6 +326,25 @@ async fn run_owned_node_with_tray(
         let controller = controller.clone();
         let stop = cancel.clone();
         tasks.spawn(async move {
+            let mut delay = Duration::from_secs(10 * 60);
+            while ready_after(&stop, delay).await {
+                match controller.clean_restored_shards().await {
+                    Ok((0, _)) => {}
+                    Ok((files, bytes)) => {
+                        tracing::info!(files, bytes, "Removed old pieces left by restores")
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "Could not remove old pieces left by restores")
+                    }
+                }
+                delay = Duration::from_secs(24 * 60 * 60);
+            }
+        });
+    }
+    {
+        let controller = controller.clone();
+        let stop = cancel.clone();
+        tasks.spawn(async move {
             controller.run_repair_worker(stop).await;
         });
     }

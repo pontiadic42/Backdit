@@ -1,5 +1,11 @@
 //! Storage boundaries: owned reconstruction cache is not remote host capacity.
 use super::{Controller, error::ControllerError};
+use std::time::Duration;
+
+/// How long shards fetched for a restore stay on disk, so an interrupted restore or another
+/// file from the same pack does not download them again.
+const RESTORED_SHARD_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
 impl Controller {
     /// Legacy unsealed inbound requests cannot write the owned cache.
     pub async fn handle_store_request(
@@ -16,6 +22,23 @@ impl Controller {
     }
     pub async fn get_owned_cache_usage(&self) -> Result<u64, ControllerError> {
         Ok(self.shard_store.storage_used().await?)
+    }
+    /// Remove shards left on disk by restores once they are a week old.
+    ///
+    /// Nothing is removed while a repair is waiting. A restore reads these copies before it asks
+    /// any host, so for a badly damaged stripe they can be what still makes a restore possible.
+    pub async fn clean_restored_shards(&self) -> Result<(usize, u64), ControllerError> {
+        if !self
+            .metadata_work(|db| db.list_repair_jobs(1))
+            .await?
+            .is_empty()
+        {
+            return Ok((0, 0));
+        }
+        Ok(self
+            .shard_store
+            .remove_shards_older_than(RESTORED_SHARD_RETENTION)
+            .await?)
     }
     /// Resume authenticated deletion by placement ID before removing file metadata.
     pub async fn delete_file_from_network(&self, file: uuid::Uuid) -> Result<(), ControllerError> {
