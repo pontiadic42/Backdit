@@ -18,6 +18,7 @@ import { Pagination } from './files/Pagination';
 import { useTransfers } from '../context/TransferContext';
 import { useAdvancedMode } from '../context/AdvancedModeContext';
 import { DELETE_CONFIRM_COPY } from '../utils/deleteConfirm';
+import { describeRepairResult } from '../utils/formatters';
 import { formatBytes } from '../utils/transferMath';
 
 function formatUnknownError(err: unknown): string {
@@ -270,9 +271,12 @@ export function FileManager() {
                 return;
             }
             setLastRepairResult(res);
-            setDrawerNotice(
-                `Repair complete: ${res.chunks_repaired} chunk(s) repaired, ${res.shards_regenerated} shards regenerated across ${res.new_peer_assignments} new peer assignment(s).`
-            );
+            const summary = describeRepairResult(res);
+            if (summary.complete) {
+                setDrawerNotice(summary.message);
+            } else {
+                setDrawerError(summary.message);
+            }
             const fresh = await api.getFile(fileId);
             setInspectedFile((prev) => (prev?.id === fileId ? fresh : prev));
             await fetchFiles();

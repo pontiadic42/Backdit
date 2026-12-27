@@ -214,7 +214,10 @@ impl Controller {
                         let ctrl = self.clone();
                         let key = job.key;
                         match ctrl.repair_stripe_for_worker(key).await {
-                            Ok(super::RepairOutcome::Repaired(repaired_count)) => {
+                            Ok(
+                                super::RepairOutcome::Repaired(repaired_count)
+                                | super::RepairOutcome::PartiallyRepaired(repaired_count),
+                            ) => {
                                 let finish_now =
                                     crate::common::time::unix_timestamp().unwrap_or(now);
                                 crate::metrics::mark_repair_completed(finish_now);

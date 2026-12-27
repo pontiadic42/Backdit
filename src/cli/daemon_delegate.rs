@@ -7,6 +7,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use anyhow::Context;
 use backdit::api::local_client::{DaemonClient, TransferOutcome};
 use uuid::Uuid;
 
@@ -83,14 +84,16 @@ pub fn get(file_id: Uuid, output: &Path) -> anyhow::Result<()> {
 pub fn repair(file_id: Uuid) -> anyhow::Result<()> {
     let client = DaemonClient::from_local_config()?;
     let result = runtime()?.block_on(client.repair(file_id))?;
-    tracing::info!("✅ Repair complete!");
-    tracing::info!("   Chunks repaired: {}", result["chunks_repaired"]);
-    tracing::info!("   Shards regenerated: {}", result["shards_regenerated"]);
-    tracing::info!(
-        "   New peer assignments: {}",
-        result["new_peer_assignments"]
-    );
-    Ok(())
+    let status = serde_json::from_value(result["status"].clone())
+        .context("Daemon returned an unknown repair status")?;
+    let count = |field: &str| result[field].as_u64().unwrap_or(0);
+    super::file_commands::report_repair(
+        status,
+        count("chunks_repaired"),
+        count("shards_regenerated"),
+        count("new_peer_assignments"),
+        count("chunks_unrepaired"),
+    )
 }
 
 pub fn delete(file_id: Uuid) -> anyhow::Result<()> {

@@ -494,6 +494,112 @@ async fn sentinel_risk_audits_penalize_and_enqueue_repair_on_missing_or_corrupt_
     .unwrap();
 }
 
+async fn lose_piece(hosts: &[Node], row: &crate::metadata::PlacementRecord) {
+    let account = row.host.as_ref().unwrap().account_id;
+    let host = hosts
+        .iter()
+        .find(|h| h.endpoint().account == account)
+        .unwrap();
+    assert!(
+        host.objects
+            .delete_for_owner(row.id, row.owner_account_id)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_repair_reports_when_missing_pieces_were_not_replaced() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        // Only 14 hosts: a lost piece has no independent host to move to.
+        let mut hosts = Vec::new();
+        for entropy in 140..154 {
+            hosts.push(Disk::new(entropy).launch(false).await);
+        }
+        let owner = Disk::new(154).launch(false).await;
+        for host in &hosts {
+            owner_pool(&owner, host)
+                .await
+                .discover(host.peer())
+                .await
+                .unwrap();
+        }
+        // Never put two pieces on one host, so a lost piece really has nowhere to go.
+        owner
+            .disk
+            .config
+            .update(|cfg| {
+                cfg.network.allow_degraded_open_mesh = false;
+                Ok(())
+            })
+            .unwrap();
+        let controller = file_controller(&owner).await;
+        let input = owner.disk.temp.path().join("repair-report.bin");
+        tokio::fs::write(&input, b"REPAIR_REPORT_".repeat(256))
+            .await
+            .unwrap();
+        let file = controller.upload_file(input).await.unwrap();
+        let (app, token) = file_api(&owner, controller.clone());
+        let path = format!("/api/v1/files/{file}/repair");
+
+        let healthy = file_api_post(&app, &token, &path).await;
+        assert_eq!(healthy["status"], "healthy", "{healthy}");
+        assert_eq!(healthy["chunks_unrepaired"], 0);
+
+        let backup = owner.db.get_backup_intent(file).unwrap().unwrap();
+        let rows = owner
+            .db
+            .placements_for_chunk(file, backup.file_version_id, 0)
+            .unwrap();
+        lose_piece(&hosts, &rows[0].1).await;
+        let no_host = file_api_post(&app, &token, &path).await;
+        assert_eq!(no_host["status"], "incomplete", "{no_host}");
+        assert_eq!(no_host["shards_regenerated"], 0);
+        assert_eq!(no_host["chunks_unrepaired"], 1);
+
+        // One spare host for two missing pieces: progress, but not a finished repair.
+        hosts.push(Disk::new(155).launch(false).await);
+        owner_pool(&owner, &hosts[14])
+            .await
+            .discover(hosts[14].peer())
+            .await
+            .unwrap();
+        lose_piece(&hosts, &rows[1].1).await;
+        let partial = file_api_post(&app, &token, &path).await;
+        assert_eq!(partial["status"], "incomplete", "{partial}");
+        assert_eq!(partial["shards_regenerated"], 1);
+        assert_eq!(partial["chunks_unrepaired"], 1);
+
+        // The host whose piece was replaced is free again and takes the last one.
+        let finished = file_api_post(&app, &token, &path).await;
+        assert_eq!(finished["status"], "repaired", "{finished}");
+        assert_eq!(finished["shards_regenerated"], 1);
+        assert_eq!(finished["chunks_unrepaired"], 0);
+
+        // Repair switched off does nothing, so it must not report success either.
+        owner
+            .disk
+            .config
+            .update(|cfg| {
+                cfg.repair.enabled = false;
+                Ok(())
+            })
+            .unwrap();
+        let disabled = file_api_post(&app, &token, &path).await;
+        assert_eq!(disabled["status"], "incomplete", "{disabled}");
+        assert_eq!(disabled["chunks_unrepaired"], 1);
+
+        drop(app);
+        drop(controller);
+        owner.stop().await;
+        for host in hosts {
+            host.stop().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_source_repair_avoids_wan_fetch_and_falls_back_when_modified() {
     tokio::time::timeout(Duration::from_secs(180), async {

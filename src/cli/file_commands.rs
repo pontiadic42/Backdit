@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 
 use backdit::config::BackditConfig;
+use backdit::controller::RepairStatus;
 use backdit::identity;
 use backdit::network::start_network_runtime;
 
@@ -396,16 +397,39 @@ async fn repair_file_async(
 
     let result = repair_result?;
 
-    tracing::info!("");
-    tracing::info!("✅ Repair complete!");
-    tracing::info!("   Chunks repaired: {}", result.chunks_repaired);
-    tracing::info!("   Shards regenerated: {}", result.shards_regenerated);
-    tracing::info!("   New peer assignments: {}", result.new_peer_assignments);
-    if !result.excluded_peers.is_empty() {
-        tracing::info!("   Excluded peers: {}", result.excluded_peers.len());
-    }
-    tracing::info!("");
+    report_repair(
+        result.status(),
+        result.chunks_repaired as u64,
+        result.shards_regenerated as u64,
+        result.new_peer_assignments as u64,
+        result.chunks_unrepaired as u64,
+    )
+}
 
+/// Print what a repair achieved. Fails when chunks are still damaged, so scripts notice.
+pub(super) fn report_repair(
+    status: RepairStatus,
+    chunks_repaired: u64,
+    shards_regenerated: u64,
+    new_peer_assignments: u64,
+    chunks_unrepaired: u64,
+) -> anyhow::Result<()> {
+    match status {
+        RepairStatus::Healthy => {
+            tracing::info!("✅ Nothing to repair: every chunk was checked and is healthy.");
+            return Ok(());
+        }
+        RepairStatus::Repaired => tracing::info!("✅ Repair complete!"),
+        RepairStatus::Incomplete => tracing::warn!("⚠️  Repair is not complete."),
+    }
+    tracing::info!("   Chunks repaired: {chunks_repaired}");
+    tracing::info!("   Shards regenerated: {shards_regenerated}");
+    tracing::info!("   New peer assignments: {new_peer_assignments}");
+    if status == RepairStatus::Incomplete {
+        anyhow::bail!(
+            "{chunks_unrepaired} chunk(s) still have missing pieces. Either no suitable host was available, or repair is turned off, already running or limited by bandwidth settings. Run the repair again later."
+        );
+    }
     Ok(())
 }
 

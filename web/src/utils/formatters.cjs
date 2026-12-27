@@ -49,7 +49,24 @@ function computeLedgerGibHours(ledger, nowSeconds) {
   return accrued / BYTE_SECONDS_PER_GIB_HOUR;
 }
 
+/** Plain summary of a manual repair; `complete` is false while chunks are still damaged. */
+function describeRepairResult(result) {
+  const { status, chunks_repaired, shards_regenerated, new_peer_assignments } = result;
+  if (status === 'healthy') {
+    return { complete: true, message: 'Nothing to repair: every chunk was checked and is healthy.' };
+  }
+  const done = `${chunks_repaired} chunk(s) repaired, ${shards_regenerated} shards regenerated across ${new_peer_assignments} new peer assignment(s).`;
+  if (status === 'incomplete') {
+    return {
+      complete: false,
+      message: `Repair is not complete: ${result.chunks_unrepaired} chunk(s) still have missing pieces. Either no suitable host was available, or repair is turned off, already running or limited by bandwidth settings. ${done}`,
+    };
+  }
+  return { complete: true, message: `Repair complete: ${done}` };
+}
+
 module.exports = {
+  describeRepairResult,
   middleEllipsis,
   formatAccountIdHex,
   formatAgeSeconds,
