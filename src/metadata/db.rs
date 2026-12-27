@@ -301,6 +301,17 @@ impl MetadataDb {
         worker_result
     }
 
+    /// After one failed read or write, such as on a full disk, redb refuses every later
+    /// write until the database is opened again, even when the cause is gone.
+    pub fn needs_reopen(&self) -> bool {
+        matches!(
+            self.db.try_begin_write(),
+            Err(redb::TransactionError::Storage(
+                redb::StorageError::PreviousIo
+            ))
+        )
+    }
+
     /// Returns the monotonic write/invalidation epoch for cached read summaries.
     pub fn summary_epoch(&self) -> u64 {
         self.summary_epoch.load(Ordering::Acquire)
