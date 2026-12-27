@@ -50,6 +50,12 @@ pub enum RecoveryError {
     Time(#[from] crate::common::time::TimeError),
     #[error("No valid account backup found in DHT")]
     NoBackupFound,
+    #[error(
+        "Another computer with the same 24 words has published a newer recovery index (sequence \
+         {sequence}). Publishing from here would replace it, and files listed only there could no \
+         longer be recovered with the words"
+    )]
+    NewerIndexElsewhere { sequence: u64 },
     #[error("All recovery capsule providers failed or returned invalid data")]
     CapsuleResolutionFailed,
     #[error(

@@ -61,3 +61,4 @@ mod tests_partial;
 mod tests_publish;
 mod tests_rebuild;
 mod tests_restore;
+mod tests_two_computers;

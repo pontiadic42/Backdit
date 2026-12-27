@@ -85,8 +85,8 @@ export const api = {
     repairFile: (id: string): Promise<RepairFileResult> =>
         apiFetch(`/files/${encodeURIComponent(id)}/repair`, { method: 'POST' }, LONG_TIMEOUT_MS),
 
-    publishRecovery: (): Promise<PublishRecoveryResponse> =>
-        apiFetch('/recovery/publish', { method: 'POST' }, LONG_TIMEOUT_MS),
+    publishRecovery: (replace = false): Promise<PublishRecoveryResponse> =>
+        apiFetch(`/recovery/publish${replace ? '?replace=true' : ''}`, { method: 'POST' }, LONG_TIMEOUT_MS),
 
     getLedgers: (): Promise<BilateralAccountLedger[]> => apiFetch('/ledgers'),
 
