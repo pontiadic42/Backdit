@@ -79,7 +79,8 @@ fn schema_rejects_legacy_and_unknown_versions_without_adopting_data() {
 
     // Previously generated v0.1.2 (schema 1) and unknown future schemas are rejected intact
     // rather than silently adopted.
-    for version in (1u32..14).filter(|&v| v != crate::metadata::METADATA_SCHEMA_VERSION) {
+    // Schema 4 is upgradable and covered by the `migrate` tests.
+    for version in (1u32..14).filter(|v| ![4, METADATA_SCHEMA_VERSION].contains(v)) {
         let old_v2 = dir.path().join(format!("old-schema-{version}.redb"));
         {
             let db = redb::Database::create(&old_v2).unwrap();

@@ -29,6 +29,7 @@ mod file_ops;
 mod health_ops;
 mod host_placement;
 mod journal_ops;
+mod migrate;
 mod pack_ops;
 mod peer_ops;
 mod placement;
@@ -55,6 +56,7 @@ pub use capsule_ops::{
 };
 pub use db::*;
 pub use host_placement::*;
+pub use migrate::schema_backup_paths;
 pub use pack_ops::PackDeleteAction;
 pub use peer_ops::{
     DRAINING_DEADLINE_MAX_FUTURE_SECS, DRAINING_DEADLINE_PAST_SLACK_SECS,

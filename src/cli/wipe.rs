@@ -80,6 +80,14 @@ pub fn run_wipe(args: WipeArgs) -> anyhow::Result<()> {
         owned_files.insert(cfg.storage.data_dir.join("metadata.redb"));
     }
 
+    // Copies kept by a database upgrade hold the same private data as the database.
+    let upgrade_backups: Vec<_> = owned_files
+        .iter()
+        .filter(|file| file.ends_with("metadata.redb"))
+        .flat_map(|file| backdit::metadata::schema_backup_paths(file))
+        .collect();
+    owned_files.extend(upgrade_backups);
+
     // 1) Delete owned subpaths/files first before removing base directories.
     for dir in owned_dirs {
         if is_dangerous_dir(&dir) {
