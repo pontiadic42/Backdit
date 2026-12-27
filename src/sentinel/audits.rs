@@ -91,9 +91,7 @@ impl Sentinel {
     /// keeps `check_offline_bans` active, enqueues repairs on reachable failures, and
     /// transitions audited files from `"unknown"` to `"healthy"` / `"at_risk"` / `"critical"`.
     pub async fn run_risk_based_audits(&self, now: u64) {
-        use crate::metadata::{
-            BanReason, PlacementId, PlacementRecord, RiskLevel, repair_policy::RepairKey,
-        };
+        use crate::metadata::{PlacementId, PlacementRecord, RiskLevel, repair_policy::RepairKey};
         use crate::network::NetworkError;
         use crate::network::protocol::{HostEndpoint, PlacementClientPool, RemoteError};
         use futures::stream::{self, StreamExt};
@@ -246,20 +244,8 @@ impl Sentinel {
                         return out;
                     }
 
-                    // Skip offline peers - offline != malicious proof failure.
-                    let ban_state = stats.ban_state(now);
-                    if matches!(
-                        ban_state,
-                        BanReason::OfflineFresh { .. } | BanReason::OfflineMature { .. }
-                    ) {
-                        debug!(
-                            "Skipping audit for offline peer {:?}",
-                            hex::encode(&peer_id)
-                        );
-                        let _ = db.update_peer_audit_timestamp(&peer_id, now);
-                        return out;
-                    }
-
+                    // Offline peers are audited too: only a passed audit clears the offline
+                    // state, and an unreachable reply carries no score penalty.
                     let mut rng: rand::rngs::StdRng = rand::make_rng();
 
                     // Select up to `intensity` placements via LRA + 1 random sweep.
