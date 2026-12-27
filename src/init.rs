@@ -530,7 +530,8 @@ pub fn validate_storage_account(
     Ok(())
 }
 
-/// Every network entry point validates its owned certificate before using a device.
+/// Every network entry point validates its owned certificate before using a device. An expiring
+/// one is renewed in memory, so that a command works even if only the daemon has renewed its own.
 pub fn validate_runtime_identity(
     config: &BackditConfig,
     bundle: &IdentityBundle,
@@ -538,7 +539,7 @@ pub fn validate_runtime_identity(
     validate_storage_account(config, bundle)?;
     let now =
         crate::common::time::unix_timestamp().map_err(|e| InitError::Validation(e.to_string()))?;
-    bundle.certificate().authorize(
+    bundle.valid_certificate(now)?.authorize(
         bundle.account().account_id(),
         bundle.device_keypair().public().to_peer_id(),
         now,
@@ -592,13 +593,12 @@ mod tests {
         ));
         std::fs::write(&account_marker, bundle.account().account_id().to_string()).unwrap();
 
-        // Restoring the same account alone does not authorize an expired device.
+        // The bundle on disk may still hold a certificate that has expired since.
         let mnemonic = identity::parse_mnemonic(&result.mnemonic.join(" ")).unwrap();
         let expired = IdentityBundle::from_mnemonic(&mnemonic, 0).unwrap();
-        assert!(matches!(
-            validate_runtime_identity(&config, &expired),
-            Err(InitError::Identity(IdentityError::ExpiredCertificate))
-        ));
+        let old_serial = expired.certificate().serial;
+        validate_runtime_identity(&config, &expired).unwrap();
+        assert_ne!(expired.certificate().serial, old_serial);
     }
 
     #[tokio::test]
