@@ -599,6 +599,42 @@ async fn production_v2_replayed_nonce_and_unproven_store_cannot_publish_objects(
     .unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nodes_that_keep_running_outlive_the_certificate_they_started_with() {
+    let now = crate::common::time::unix_timestamp().unwrap();
+    let expires = now + 4;
+    let launch = |entropy: u8| {
+        let mut disk = Disk::new(entropy);
+        disk.identity = Arc::new(
+            IdentityBundle::from_mnemonic(
+                &bip39::Mnemonic::from_entropy(&[entropy; 32]).unwrap(),
+                expires - crate::device::DEFAULT_CERTIFICATE_LIFETIME,
+            )
+            .unwrap(),
+        );
+        disk.launch(false)
+    };
+    let host = launch(120).await;
+    let owner = launch(121).await;
+    let client = owner.client(&host).await;
+    let bytes = b"stored before the certificates expired";
+    let hash = Sha256::digest(bytes).into();
+    let receipt = client
+        .store(PlacementId::random(), bytes, hash)
+        .await
+        .unwrap();
+
+    while crate::common::time::unix_timestamp().unwrap() <= expires {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    client.get_verified(&receipt, hash).await.unwrap();
+    let later = client
+        .store(PlacementId::random(), bytes, hash)
+        .await
+        .unwrap();
+    client.audit(&later).await.unwrap();
+}
+
 #[tokio::test]
 async fn production_v2_friends_only_requires_actual_transport_friend() {
     tokio::time::timeout(Duration::from_secs(20), async {

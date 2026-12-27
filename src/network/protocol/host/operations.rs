@@ -359,7 +359,9 @@ impl HostService {
                         store_fingerprint: fingerprint,
                     },
                     current_time()?,
-                    self.identity.certificate(),
+                    self.identity
+                        .valid_certificate(current_time()?)
+                        .map_err(|_| internal())?,
                     self.identity.device_keypair(),
                 )
                 .map_err(metadata_error)?;
