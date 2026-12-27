@@ -514,6 +514,13 @@ async fn production_store_wave_failure_drains_siblings_and_restarts_with_every_o
         );
         drop(controller);
         let owner = owner.stop().await.launch(false).await;
+        // Hosts may still be closing the connection to the previous process.
+        for host in &hosts {
+            let pool = owner_pool(&owner, host).await;
+            while pool.discover(host.peer()).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
         let controller = file_controller(&owner).await;
         assert_eq!(controller.resume_upload(transfer.id).await.unwrap(), file);
         let resumed = owner
