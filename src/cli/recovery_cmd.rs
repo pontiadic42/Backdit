@@ -7,14 +7,15 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+use backdit::account::AccountKeys;
 use backdit::config::BackditConfig;
 use backdit::identity::{IdentityBundle, IdentityError};
 use backdit::metadata::MetadataDb;
 use backdit::network::start_network_runtime;
 use backdit::paths;
 use backdit::recovery::{
-    RecoveryCapsule, RecoveryCheckpoint, RecoveryRestoreOptions, next_capsule_sequence,
-    restore_clean_machine,
+    RecoveryCapsule, RecoveryCapsuleHeader, RecoveryCapsulePayload, RecoveryCheckpoint,
+    RecoveryRestoreOptions, next_capsule_sequence, restore_clean_machine, restore_from_export,
 };
 use backdit::runtime_config::RuntimeConfig;
 
@@ -51,6 +52,11 @@ pub enum RecoveryAction {
         /// Path to a file containing the 24-word mnemonic
         #[arg(long, value_name = "PATH", conflicts_with = "mnemonic")]
         mnemonic_file: Option<PathBuf>,
+
+        /// Restore from a file written by `backdit recovery export` when the recovery index
+        /// on the network cannot be used. Backups made after the export are not included.
+        #[arg(long, value_name = "PATH")]
+        from_file: Option<PathBuf>,
 
         /// Target data directory to restore metadata into
         #[arg(long)]
@@ -114,6 +120,7 @@ pub fn run_recovery(action: RecoveryAction) -> Result<()> {
         RecoveryAction::Restore {
             mnemonic,
             mnemonic_file,
+            from_file,
             data_dir,
             chunks_dir,
             quota_gb,
@@ -127,6 +134,7 @@ pub fn run_recovery(action: RecoveryAction) -> Result<()> {
         } => run_restore(
             mnemonic,
             mnemonic_file,
+            from_file,
             data_dir,
             chunks_dir,
             quota_gb,
@@ -346,7 +354,7 @@ fn run_export(output: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<()> 
         .export_recovery_payload()
         .context("Failed to export recovery payload")?;
     let sequence = next_capsule_sequence(0);
-    let capsule = RecoveryCapsule::seal(&payload, bundle.account(), sequence)
+    let capsule = RecoveryCapsule::seal_export(&payload, bundle.account(), sequence)
         .context("Failed to seal recovery capsule")?;
     let encoded = capsule.encode();
 
@@ -382,6 +390,7 @@ fn run_export(output: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<()> 
 fn run_restore(
     mnemonic: Option<String>,
     mnemonic_file: Option<PathBuf>,
+    from_file: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     chunks_dir: Option<PathBuf>,
     quota_gb: Option<u64>,
@@ -421,6 +430,9 @@ fn run_restore(
     let mnemonic_str = Zeroizing::new(words.join(" "));
     let parsed_mnemonic = bip39::Mnemonic::parse(mnemonic_str.as_str())
         .map_err(|e| anyhow::anyhow!("Invalid BIP-39 mnemonic: {e}"))?;
+    let export = from_file
+        .map(|path| read_export_file(&path, &parsed_mnemonic))
+        .transpose()?;
 
     let resolved_data_dir = match data_dir {
         Some(p) => p,
@@ -505,14 +517,30 @@ fn run_restore(
 
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
-        let res = restore_clean_machine(
-            &identity,
-            &staging_db,
-            &network.handle,
-            None,
-            restore_options,
-        )
-        .await;
+        let res = match export {
+            Some(export) => restore_from_export(
+                &identity,
+                &staging_db,
+                &network.handle,
+                &export,
+                restore_options,
+            )
+            .await
+            .map(|index_on_hosts| {
+                print_export_notice(&export.0, index_on_hosts.is_some());
+                (export.0, export.1, None)
+            }),
+            None => {
+                restore_clean_machine(
+                    &identity,
+                    &staging_db,
+                    &network.handle,
+                    None,
+                    restore_options,
+                )
+                .await
+            }
+        };
 
         cancel.cancel();
         let _ = network.task.await;
@@ -668,6 +696,41 @@ fn restore_identity(
 
 fn apply_recovery_peers(config: &mut BackditConfig, peers: Vec<String>) {
     config.network.bootnodes.extend(peers);
+}
+
+/// Opens an export file before anything on this machine is changed.
+fn read_export_file(
+    path: &std::path::Path,
+    mnemonic: &bip39::Mnemonic,
+) -> Result<(RecoveryCapsuleHeader, RecoveryCapsulePayload)> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("Failed to read export file {}", path.display()))?;
+    let account = AccountKeys::from_mnemonic(mnemonic)?;
+    RecoveryCapsule::open_export(&bytes, &account).with_context(|| {
+        format!(
+            "Cannot use {}. It must be a complete file from `backdit recovery export`, made with the same 24 words",
+            path.display()
+        )
+    })
+}
+
+fn print_export_notice(header: &RecoveryCapsuleHeader, asked_hosts: bool) {
+    let hours = backdit::common::time::unix_timestamp()
+        .unwrap_or(0)
+        .saturating_sub(header.created_at)
+        / 3600;
+    let age = if hours < 48 {
+        format!("{hours} hour(s)")
+    } else {
+        format!("{} days", hours / 24)
+    };
+    println!("Restored from an export file made {age} ago");
+    eprintln!("WARNING: Backups made after the export are not in this file.");
+    if !asked_hosts {
+        eprintln!(
+            "WARNING: No recovery index was found on any host, so it is not known whether a newer one exists. The next backup replaces it."
+        );
+    }
 }
 
 fn persist_restored_config_and_dirs(

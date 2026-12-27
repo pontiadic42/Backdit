@@ -164,11 +164,42 @@ impl RecoveryCapsule {
         account: &AccountKeys,
         sequence: u64,
     ) -> Result<Self, RecoveryError> {
+        Self::seal_up_to(
+            payload,
+            account,
+            sequence,
+            MAX_CAPSULE_PLAINTEXT_BYTES,
+            MAX_CAPSULE_CIPHERTEXT_BYTES,
+        )
+    }
+
+    /// Seals the whole catalog into an offline export file, which [`Self::open_export`] reads.
+    pub fn seal_export(
+        payload: &RecoveryCapsulePayload,
+        account: &AccountKeys,
+        sequence: u64,
+    ) -> Result<Self, RecoveryError> {
+        Self::seal_up_to(
+            payload,
+            account,
+            sequence,
+            MAX_EXPORT_CIPHERTEXT_BYTES,
+            MAX_EXPORT_CIPHERTEXT_BYTES,
+        )
+    }
+
+    fn seal_up_to(
+        payload: &RecoveryCapsulePayload,
+        account: &AccountKeys,
+        sequence: u64,
+        max_plaintext_bytes: usize,
+        max_ciphertext_bytes: usize,
+    ) -> Result<Self, RecoveryError> {
         payload.validate()?;
         let compact = payload.to_compact();
         let serialized = postcard::to_allocvec(&compact)
             .map_err(|e| RecoveryError::SerializationError(e.to_string()))?;
-        if serialized.len() > MAX_CAPSULE_PLAINTEXT_BYTES {
+        if serialized.len() > max_plaintext_bytes {
             return Err(RecoveryError::InvalidBackup(
                 "Recovery capsule payload exceeds size limit".into(),
             ));
@@ -214,10 +245,11 @@ impl RecoveryCapsule {
             )
             .map_err(|e| RecoveryError::EncryptionError(e.to_string()))?;
 
-        if ciphertext.len() > MAX_CAPSULE_CIPHERTEXT_BYTES {
-            return Err(RecoveryError::InvalidBackup(
-                "Encrypted capsule exceeds 1 MiB ceiling".into(),
-            ));
+        if ciphertext.len() > max_ciphertext_bytes {
+            return Err(RecoveryError::InvalidBackup(format!(
+                "Encrypted capsule exceeds {} MiB ceiling",
+                max_ciphertext_bytes / (1024 * 1024)
+            )));
         }
 
         // Fast-auth hash: BLAKE3 digest of ciphertext
@@ -254,7 +286,44 @@ impl RecoveryCapsule {
         ciphertext: &[u8],
         account: &AccountKeys,
     ) -> Result<RecoveryCapsulePayload, RecoveryError> {
-        header.verify_signature()?;
+        Self::unseal_up_to(
+            header,
+            ciphertext,
+            account,
+            MAX_CAPSULE_PLAINTEXT_BYTES,
+            MAX_CAPSULE_CIPHERTEXT_BYTES,
+        )
+    }
+
+    /// Reads an offline export file written from [`Self::seal_export`].
+    pub fn open_export(
+        bytes: &[u8],
+        account: &AccountKeys,
+    ) -> Result<(RecoveryCapsuleHeader, RecoveryCapsulePayload), RecoveryError> {
+        let Some((header, ciphertext)) = bytes.split_at_checked(HEADER_SIZE) else {
+            return Err(RecoveryError::InvalidBackup(
+                "Capsule shorter than header size".into(),
+            ));
+        };
+        let header = RecoveryCapsuleHeader::decode_up_to(header, MAX_EXPORT_CIPHERTEXT_BYTES)?;
+        let payload = Self::unseal_up_to(
+            &header,
+            ciphertext,
+            account,
+            MAX_EXPORT_CIPHERTEXT_BYTES,
+            MAX_EXPORT_CIPHERTEXT_BYTES,
+        )?;
+        Ok((header, payload))
+    }
+
+    fn unseal_up_to(
+        header: &RecoveryCapsuleHeader,
+        ciphertext: &[u8],
+        account: &AccountKeys,
+        max_plaintext_bytes: usize,
+        max_ciphertext_bytes: usize,
+    ) -> Result<RecoveryCapsulePayload, RecoveryError> {
+        header.verify_signature_up_to(max_ciphertext_bytes)?;
         if header.subtype != CAPSULE_SUBTYPE_MONOLITHIC {
             return Err(RecoveryError::InvalidBackup(
                 "Capsule subtype mismatch (expected monolithic)".into(),
@@ -300,7 +369,8 @@ impl RecoveryCapsule {
             )
             .map_err(|e| RecoveryError::DecryptionError(e.to_string()))?;
 
-        let payload = decode_capsule_plaintext(&plaintext, header.owner_account_id)?;
+        let payload =
+            decode_capsule_plaintext(&plaintext, header.owner_account_id, max_plaintext_bytes)?;
         payload.validate()?;
         Ok(payload)
     }
@@ -342,8 +412,9 @@ impl RecoveryCapsule {
 pub(super) fn decode_capsule_plaintext(
     plaintext: &[u8],
     owner_account_id: AccountId,
+    max_plaintext_bytes: usize,
 ) -> Result<RecoveryCapsulePayload, RecoveryError> {
-    if plaintext.len() > MAX_CAPSULE_PLAINTEXT_BYTES {
+    if plaintext.len() > max_plaintext_bytes {
         return Err(RecoveryError::InvalidBackup(
             "Recovery capsule plaintext exceeds size limit".into(),
         ));

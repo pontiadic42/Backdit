@@ -8,12 +8,14 @@
 
 mod compact;
 mod discover;
+mod export;
 mod inline;
 mod publish;
 mod restore;
 
 pub use compact::{cleanup_pending_recovery_retirements, repair_degraded_capsule_segments};
 pub use discover::{DiscoveredRecoveryCapsule, discover_recovery_capsule};
+pub use export::restore_from_export;
 pub use publish::{
     publish_recovery_capsule, publish_recovery_capsule_with_config,
     publish_recovery_capsule_with_pool,
