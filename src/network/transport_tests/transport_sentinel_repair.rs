@@ -1090,3 +1090,88 @@ async fn sentinel_detects_reframed_inner_payload_bitrot_and_heals() {
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repair_uses_intact_local_source_when_fewer_than_eight_pieces_survive() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        // 14 initial hosts plus 7 fresh replacement hosts.
+        let mut hosts = Vec::new();
+        for entropy in 100..121 {
+            hosts.push(Disk::new(entropy).launch(false).await);
+        }
+        let owner = Disk::new(121).launch(false).await;
+        for host in &hosts {
+            owner_pool(&owner, host)
+                .await
+                .discover(host.peer())
+                .await
+                .unwrap();
+        }
+        let controller = file_controller(&owner).await;
+        let input = owner.disk.temp.path().join("critical-repair.bin");
+        let original = b"BELOW_THRESHOLD_LOCAL_SOURCE_".repeat(256);
+        tokio::fs::write(&input, &original).await.unwrap();
+        let file = controller.upload_file(input.clone()).await.unwrap();
+        let backup = owner.db.get_backup_intent(file).unwrap().unwrap();
+        let key = crate::metadata::repair_policy::RepairKey {
+            file,
+            version: backup.file_version_id,
+            stripe: 0,
+        };
+
+        // Lose 7 of 14 pieces: one fewer than reconstruction from peers needs.
+        let rows = owner
+            .db
+            .placements_for_chunk(file, backup.file_version_id, 0)
+            .unwrap();
+        for (_, row) in rows.iter().take(7) {
+            let account = row.host.as_ref().unwrap().account_id;
+            let host = hosts
+                .iter()
+                .find(|h| h.endpoint().account == account)
+                .unwrap();
+            assert!(
+                host.objects
+                    .delete_for_owner(row.id, row.owner_account_id)
+                    .await
+                    .unwrap()
+            );
+        }
+
+        // A changed original must not be used, and must not weaken the refusal.
+        let mut modified = original.clone();
+        modified[42] ^= 0xFF;
+        tokio::fs::write(&input, &modified).await.unwrap();
+        assert!(matches!(
+            controller.repair_stripe(key).await,
+            Err(crate::controller::ControllerError::DownloadFailed {
+                fetched: 7,
+                needed: 8,
+                ..
+            })
+        ));
+
+        tokio::fs::write(&input, &original).await.unwrap();
+        assert_eq!(
+            controller.repair_stripe(key).await.unwrap(),
+            crate::controller::repair::RepairOutcome::Repaired(7)
+        );
+
+        // The healed copy alone restores the file.
+        tokio::fs::remove_file(&input).await.unwrap();
+        let restored = owner.disk.temp.path().join("critical-restored.bin");
+        controller
+            .download_file(file, restored.clone())
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(&restored).await.unwrap(), original);
+
+        drop(controller);
+        owner.stop().await;
+        for host in hosts {
+            host.stop().await;
+        }
+    })
+    .await
+    .unwrap();
+}

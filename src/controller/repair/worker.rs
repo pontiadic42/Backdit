@@ -1,7 +1,40 @@
 use super::*;
 
 impl Controller {
-    pub(super) async fn try_encode_stripe_from_local_source(
+    /// Path of the original file, when this backup was made directly from one.
+    pub(super) async fn local_source_path(
+        &self,
+        manifest: &crate::metadata::FileManifest,
+    ) -> Option<std::path::PathBuf> {
+        if manifest.storage != crate::metadata::FileStorage::Direct {
+            return None;
+        }
+        let file_id = manifest.id;
+        self.metadata_work(move |db| db.get_local_source_path(&file_id))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Rebuild all pieces of a stripe from the original file. Returns `None` unless every
+    /// piece matches the hash recorded at upload.
+    pub(super) async fn encode_stripe_from_local_source(
+        &self,
+        manifest: &crate::metadata::FileManifest,
+        backup: &crate::metadata::BackupIntent,
+        stripe_idx: u32,
+    ) -> Option<Vec<vault::Shard>> {
+        let local_path = self.local_source_path(manifest).await?;
+        let file_id = manifest.id;
+        let expected_hashes = self
+            .metadata_work(move |db| db.get_shard_hashes_for_chunk(&file_id, stripe_idx))
+            .await
+            .ok()?;
+        self.try_encode_stripe_from_local_source(&local_path, backup, stripe_idx, &expected_hashes)
+            .await
+    }
+
+    async fn try_encode_stripe_from_local_source(
         &self,
         local_path: &std::path::Path,
         backup: &crate::metadata::BackupIntent,

@@ -451,12 +451,15 @@ impl Controller {
             return Ok(RepairOutcome::AlreadyHealthy);
         }
 
-        if verified_count < REPAIR_THRESHOLD {
-            return Err(ControllerError::DownloadFailed {
-                chunk_index: key.stripe,
-                fetched: verified_count,
-                needed: REPAIR_THRESHOLD,
-            });
+        // Peers alone can no longer rebuild this stripe, but the owner's original file may.
+        let below_threshold = || ControllerError::DownloadFailed {
+            chunk_index: key.stripe,
+            fetched: verified_count,
+            needed: REPAIR_THRESHOLD,
+        };
+        let needs_local_source = verified_count < REPAIR_THRESHOLD;
+        if needs_local_source && self.local_source_path(manifest).await.is_none() {
+            return Err(below_threshold());
         }
 
         // 2. Identify missing shards (or duplicate-host shards during Open-mode alpha diversity
@@ -634,6 +637,18 @@ impl Controller {
             replacements,
         };
 
+        // Without eight verified pieces, prove that the local source still matches every
+        // recorded piece hash before planning, so no plan exists that cannot be completed.
+        let local_shards = if needs_local_source {
+            Some(
+                self.encode_stripe_from_local_source(manifest, backup, key.stripe)
+                    .await
+                    .ok_or_else(below_threshold)?,
+            )
+        } else {
+            None
+        };
+
         // Prepare the repair plan in metadata
         let plan_guard = admission.clone();
         let plan_claim = claim.clone();
@@ -641,7 +656,14 @@ impl Controller {
         let plan_input = plan.clone();
         let active_plan = self
             .metadata_work(move |db| {
-                db.prepare_repair_plan(&plan_claim, &plan_guard, &plan_input, plan_now, &repair_cfg)
+                db.prepare_repair_plan(
+                    &plan_claim,
+                    &plan_guard,
+                    &plan_input,
+                    plan_now,
+                    &repair_cfg,
+                    needs_local_source,
+                )
             })
             .await?;
 
@@ -650,32 +672,13 @@ impl Controller {
         let key_bytes = self.encryption_key;
         let nonce = backup.nonce;
         let stripe_idx = key.stripe;
-        let file_id = key.file;
 
-        let local_shards = if manifest.storage == crate::metadata::FileStorage::Direct {
-            if let Ok(Some(local_path)) = self
-                .metadata_work(move |db| db.get_local_source_path(&file_id))
-                .await
-            {
-                if let Ok(expected_hashes) = self
-                    .metadata_work(move |db| db.get_shard_hashes_for_chunk(&file_id, stripe_idx))
+        let local_shards = match local_shards {
+            Some(shards) => Some(shards),
+            None => {
+                self.encode_stripe_from_local_source(manifest, backup, stripe_idx)
                     .await
-                {
-                    self.try_encode_stripe_from_local_source(
-                        &local_path,
-                        backup,
-                        stripe_idx,
-                        &expected_hashes,
-                    )
-                    .await
-                } else {
-                    None
-                }
-            } else {
-                None
             }
-        } else {
-            None
         };
 
         let shards = if let Some(shards) = local_shards {
