@@ -332,14 +332,16 @@ pub async fn restore_clean_machine(
     );
     let restored_capsule_hash = winner_header.canonical_hash();
     run_db_blocking(|| {
+        // Backups made before the index was found are not in it and still have to be published.
+        let has_new_backups = !metadata.list_files()?.is_empty();
         metadata.hydrate_recovery_capsule_with_segments(
             &payload,
             &ledgers,
             Some(&root_body),
             Some(restored_capsule_hash),
         )?;
-        if let Err(err) = metadata.set_capsule_dirty(false) {
-            warn!(error = %err, "Failed clearing capsule dirty flag after hydration");
+        if let Err(err) = metadata.set_capsule_dirty(has_new_backups) {
+            warn!(error = %err, "Failed updating capsule dirty flag after hydration");
         }
         Ok::<_, RecoveryError>(())
     })?;

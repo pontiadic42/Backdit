@@ -374,6 +374,17 @@ async fn refuse_to_replace_newer_index(
     cursor: &ReplicaCandidateCursor,
     known_sequence: u64,
 ) -> Result<(), RecoveryError> {
+    // The hosts holding the old index may just not be reachable yet, so asking is not enough.
+    let restore_pending_since = run_db_blocking(|| metadata.recovery_restore_pending_since())
+        .map_err(RecoveryError::MetadataError)?;
+    if let Some(since) = restore_pending_since
+        && current_time()
+            .map_err(|e| RecoveryError::InvalidBackup(e.to_string()))?
+            .saturating_sub(since)
+            < RESTORE_PENDING_HOLD_SECS
+    {
+        return Err(RecoveryError::RestorePending);
+    }
     let locator = compute_capsule_locator(identity.account());
     let known_sequence = known_sequence.max(
         run_db_blocking(|| metadata.acknowledged_recovery_sequence())

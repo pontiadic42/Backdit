@@ -39,6 +39,9 @@ pub const TARGET_CONFIRMED_REPLICAS: usize = 20;
 const CAPSULE_PUBLISH_CONCURRENCY: usize = 4;
 /// How long to wait for each answer when looking for a newer index of the same account.
 const NEWER_INDEX_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long publishing waits for the index of a recovered account. The account may never have had
+/// one, so new backups must become recoverable at some point.
+const RESTORE_PENDING_HOLD_SECS: u64 = 24 * 60 * 60;
 
 /// Runs blocking synchronous `redb` recovery operations on a multi-threaded Tokio worker
 /// via `block_in_place` so async swarm/API tasks are never starved, while staying safe on

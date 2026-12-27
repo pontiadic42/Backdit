@@ -128,6 +128,9 @@ impl Sentinel {
                     "Recovery capsule successfully published to peers"
                 );
             }
+            Err(error @ crate::recovery::RecoveryError::RestorePending) => {
+                info!(%error, "Recovery capsule not published");
+            }
             Err(error) => {
                 warn!(%error, "Recovery capsule republish failed");
                 if let crate::recovery::RecoveryError::NewerIndexElsewhere { .. } = error {

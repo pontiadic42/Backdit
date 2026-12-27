@@ -38,6 +38,8 @@ const ATTEMPTED_ROOTS_KEY: &[u8] = b"rec:attempted_roots";
 const MAX_ATTEMPTED_ROOTS: usize = 256;
 /// Highest sequence the user agreed to replace by restoring an older index.
 const ACKNOWLEDGED_SEQUENCE_KEY: &[u8] = b"rec:acknowledged_seq";
+/// When this installation was recovered from the words, while the index is not restored yet.
+const RESTORE_PENDING_SINCE_KEY: &[u8] = b"rec:restore_pending_since";
 
 impl MetadataDb {
     fn recovery_marker(&self, key: &[u8]) -> Result<Vec<u8>, MetadataError> {
@@ -77,6 +79,22 @@ impl MetadataDb {
 
     pub(crate) fn clear_attempted_recovery_roots(&self) -> Result<(), MetadataError> {
         self.set_recovery_marker(ATTEMPTED_ROOTS_KEY, &[])
+    }
+
+    /// Remember that the index of a recovered account still has to be restored.
+    pub fn set_recovery_restore_pending(&self, since: u64) -> Result<(), MetadataError> {
+        self.set_recovery_marker(RESTORE_PENDING_SINCE_KEY, &since.to_be_bytes())
+    }
+
+    /// Time of the recovery if its index is not restored yet. Restoring or publishing an index
+    /// settles it.
+    pub(crate) fn recovery_restore_pending_since(&self) -> Result<Option<u64>, MetadataError> {
+        let raw = self.recovery_marker(RESTORE_PENDING_SINCE_KEY)?;
+        let since = crate::common::bytes::read_array::<8>(&raw, 0).map(u64::from_be_bytes);
+        Ok(match since {
+            Some(_) if self.load_local_recovery_state()?.published_root.is_some() => None,
+            since => since,
+        })
     }
 
     pub(crate) fn acknowledged_recovery_sequence(&self) -> Result<u64, MetadataError> {

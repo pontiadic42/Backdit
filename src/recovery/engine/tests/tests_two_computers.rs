@@ -282,3 +282,46 @@ async fn own_index_is_recognised_after_lost_replies_and_a_deliberately_old_resto
     restored.add_file("four.txt");
     assert!(restored.publish().await.unwrap() > unreadable);
 }
+
+#[tokio::test]
+async fn new_backups_before_the_restore_keep_the_old_file_list() {
+    let swarm = Swarm::new(340).await;
+    let lost = swarm.computer(42, "lost");
+    lost.add_file("old.txt");
+    lost.publish().await.unwrap();
+
+    // The replacement makes a backup before it reaches any host with the old index.
+    let replacement = swarm.computer(42, "replacement");
+    replacement
+        .db
+        .set_recovery_restore_pending(current_time().unwrap())
+        .unwrap();
+    replacement.add_file("new.txt");
+    assert!(matches!(
+        replacement.publish().await,
+        Err(RecoveryError::RestorePending)
+    ));
+
+    replacement.restore(Default::default()).await.unwrap();
+    assert_eq!(replacement.files(), ["new.txt", "old.txt"]);
+    assert!(replacement.db.is_capsule_dirty().unwrap());
+    replacement.publish().await.unwrap();
+    let next = swarm.computer(42, "next");
+    next.restore(Default::default()).await.unwrap();
+    assert_eq!(next.files(), ["new.txt", "old.txt"]);
+    assert!(!next.db.is_capsule_dirty().unwrap());
+
+    // Words without any index: new backups are held back for a day only.
+    let unused = swarm.computer(43, "unused");
+    let day_ago = current_time().unwrap() - RESTORE_PENDING_HOLD_SECS;
+    unused.db.set_recovery_restore_pending(day_ago).unwrap();
+    unused.add_file("first.txt");
+    unused.publish().await.unwrap();
+    assert!(
+        unused
+            .db
+            .recovery_restore_pending_since()
+            .unwrap()
+            .is_none()
+    );
+}
