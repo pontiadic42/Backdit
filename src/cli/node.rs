@@ -270,26 +270,7 @@ async fn run_owned_node_with_tray(
         let controller = controller.clone();
         let stop = cancel.clone();
         tasks.spawn(async move {
-            if !ready_after(&stop, Duration::from_secs(5)).await { return; }
-            match controller.list_resumable_uploads() {
-                Ok(transfers) => for transfer in transfers {
-                    if stop.is_cancelled() { break; }
-                    match controller.resume_upload(transfer.id).await {
-                        Ok(_) => {}
-                        Err(backdit::controller::ControllerError::FileNotFound { path }) => {
-                            tracing::info!(
-                                transfer_id = %transfer.id,
-                                path = %path.display(),
-                                "Skipping startup resume for missing local source file"
-                            );
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, transfer_id = %transfer.id, "Upload resume failed");
-                        }
-                    }
-                },
-                Err(error) => tracing::warn!(%error, "Could not list resumable uploads"),
-            }
+            controller.run_upload_resumer(stop).await;
         });
     }
     {
