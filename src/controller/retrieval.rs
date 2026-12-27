@@ -48,11 +48,14 @@ struct Measured {
 /// includes routing, transfer and owner verification; it is not network RTT.
 pub(crate) struct RetrievalQuality<K> {
     hosts: HashMap<K, Measured>,
+    /// How long healthy transfers take on the owner's connection as it is shared now.
+    expected: Duration,
 }
 impl<K> Default for RetrievalQuality<K> {
     fn default() -> Self {
         Self {
             hosts: HashMap::new(),
+            expected: Duration::ZERO,
         }
     }
 }
@@ -115,8 +118,13 @@ impl<K: Eq + Hash + Clone> RetrievalQuality<K> {
         entry.at = now;
     }
 
+    pub(crate) fn expect_transfers_to_take(&mut self, expected: Duration) {
+        self.expected = expected;
+    }
+
     fn stall_after(&self, host: &K, now: Instant) -> Duration {
         Duration::from_millis(self.rank(host, now).duration_ms.saturating_mul(6))
+            .max(self.expected.saturating_mul(3))
             .clamp(MIN_STALL, MAX_STALL)
     }
 }
@@ -221,6 +229,13 @@ impl<K: Eq + Hash + Clone> RetrievalPlanner<K> {
     pub(crate) fn admitted(&mut self, token: usize, now: Instant) {
         if let Some(active) = self.active.get_mut(&token) {
             active.started.get_or_insert(now);
+        }
+    }
+
+    /// The request is waiting for the owner's own resources again.
+    pub(crate) fn waiting(&mut self, token: usize) {
+        if let Some(active) = self.active.get_mut(&token) {
+            active.started = None;
         }
     }
 
