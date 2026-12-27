@@ -74,12 +74,14 @@ fn watch_for_lost_database(
         config_dir,
         bundle.account().account_id(),
     );
-    if record.is_newer_than(db, backdit::common::time::unix_timestamp()?)? {
+    if let Some(since) = record.is_newer_than(db, backdit::common::time::unix_timestamp()?)? {
         tracing::warn!(
             "The database is missing or older than the published file list; restoring the list from the hosts"
         );
         let data_dir = &runtime_config.active().storage.data_dir;
-        std::fs::write(data_dir.join(".needs_cloud_header_sync"), [])?;
+        // The time of this file is taken as the start of the wait.
+        std::fs::File::create(data_dir.join(".needs_cloud_header_sync"))?
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(since))?;
     }
     let db = db.clone();
     let stop = cancel.clone();
