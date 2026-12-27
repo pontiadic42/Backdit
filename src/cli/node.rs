@@ -223,6 +223,16 @@ async fn run_owned_node_with_tray(
     let gc_cancel = cancel.clone();
     tasks.spawn(gc.run_with_cancellation(gc_cancel));
 
+    {
+        let controller = controller.clone();
+        let stop = cancel.clone();
+        tasks.spawn(async move {
+            if ready_after(&stop, Duration::from_secs(5)).await {
+                backdit::api::resume_folder_backups(&controller, &stop).await;
+            }
+        });
+    }
+
     let sentinel = Sentinel::new(db.clone(), handle.clone(), runtime_config.clone())
         .with_identity_bundle(bundle.clone())
         .with_placement_pool(controller.placement_clients())

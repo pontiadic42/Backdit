@@ -14,8 +14,10 @@ use crate::api::error::ApiError;
 use crate::api::state::ApiState;
 use crate::api::types::*;
 
+mod folder_backup;
 mod local_io;
 
+pub use folder_backup::resume_folder_backups;
 pub use local_io::{download_local, upload_local};
 
 pub(super) fn file_projection(
