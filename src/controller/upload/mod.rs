@@ -369,7 +369,7 @@ impl Controller {
             Err(err) => return Err(err),
         };
         if current_fp.size != backup.source_size {
-            return Err(ControllerError::FileModified);
+            return Err(self.pause_changed_source(transfer).await);
         }
         let saved_fp = self
             .metadata_work(move |db| db.get_backup_source_fingerprint(file, backup.file_version_id))
@@ -379,13 +379,29 @@ impl Controller {
                 || current_fp.modified_unix_nanos != expected_fp.modified_unix_nanos
                 || current_fp.boundary_hash != expected_fp.boundary_hash)
         {
-            return Err(ControllerError::FileModified);
+            return Err(self.pause_changed_source(transfer).await);
         }
         transfer.status = TransferStatus::InProgress;
         transfer.error = None;
         let persist_local_source = !self.upload_sources.is_staged_path(&path).await;
         self.drive_upload(&path, &backup, &mut transfer, persist_local_source)
             .await
+    }
+
+    /// Say why the upload cannot resume, instead of leaving it "in progress" forever.
+    async fn pause_changed_source(&self, mut transfer: TransferProgress) -> ControllerError {
+        transfer.status = TransferStatus::Paused;
+        transfer.error = Some(
+            "Paused: the file changed after this backup started. Cancel this transfer and back up the file again."
+                .into(),
+        );
+        if let Err(error) = self
+            .metadata_work(move |db| db.put_transfer(&transfer))
+            .await
+        {
+            tracing::warn!(%error, "Could not record a paused upload");
+        }
+        ControllerError::FileModified
     }
 
     fn upload_driver(&self, id: Uuid) -> Result<UploadDriver, ControllerError> {
