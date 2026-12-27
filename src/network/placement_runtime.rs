@@ -19,8 +19,7 @@ impl PlacementRuntime {
         control: libp2p_stream::Control,
         cpu: PlacementCpu,
     ) -> io::Result<Self> {
-        let streams =
-            super::placement_streams::PlacementStreams::new(control, host.is_some())?.with_cpu(cpu);
+        let streams = super::placement_streams::PlacementStreams::new(control)?.with_cpu(cpu);
         Ok(Self { host, streams })
     }
 
