@@ -6,4 +6,6 @@
 import pathSanitizerCjs from './pathSanitizer.cjs';
 
 export const sanitizeFilename: (name: string) => string = pathSanitizerCjs.sanitizeFilename;
+export const downloadFilename: (contentDisposition: string | null, knownName: string) => string =
+  pathSanitizerCjs.downloadFilename;
 export const isSafeRelativePath: (path: string) => boolean = pathSanitizerCjs.isSafeRelativePath;

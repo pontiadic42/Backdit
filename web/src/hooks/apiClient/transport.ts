@@ -3,7 +3,7 @@ import {
     getStoredBrowserToken,
     storeBrowserToken,
 } from '../../lib/platform';
-import { sanitizeFilename } from '../../utils/pathSanitizer';
+import { downloadFilename } from '../../utils/pathSanitizer';
 import {
     ApiError,
     errorEnvelope,
@@ -253,15 +253,10 @@ export async function downloadFileBrowserStream(
     const totalHeader = response.headers.get('Content-Length');
     const totalBytes = totalHeader ? Number.parseInt(totalHeader, 10) || 0 : 0;
 
-    // Parse filename safely from Content-Disposition if provided
-    let filename = sanitizeFilename(fallbackFileName);
-    const cd = response.headers.get('Content-Disposition');
-    if (cd) {
-        const match = /filename="([^"]+)"/i.exec(cd);
-        if (match?.[1]) {
-            filename = sanitizeFilename(match[1]);
-        }
-    }
+    const filename = downloadFilename(
+        response.headers.get('Content-Disposition'),
+        fallbackFileName
+    );
 
     const reader = response.body?.getReader();
     const chunks: BlobPart[] = [];
