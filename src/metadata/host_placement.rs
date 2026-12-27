@@ -315,6 +315,36 @@ impl MetadataDb {
         Ok(changed)
     }
 
+    /// Withdraw the eviction notice of placements that no longer need to be drained.
+    /// A later notice then starts with its full grace period again.
+    pub fn clear_hosted_placement_draining(
+        &self,
+        ids: &[PlacementId],
+    ) -> Result<(), MetadataError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut transaction = self.begin_write_critical()?;
+        transaction.set_durability(Durability::Immediate)?;
+        {
+            let mut table = transaction.open_table(TABLE_HOST_PLACEMENTS)?;
+            for &id in ids {
+                let existing = table
+                    .get(id.as_bytes().as_slice())?
+                    .map(|value| decode_record(value.value(), id))
+                    .transpose()?;
+                if let Some(mut record) = existing
+                    && record.state == HostedPlacementState::Committed
+                    && record.draining_deadline.take().is_some()
+                {
+                    table.insert(id.as_bytes().as_slice(), serialize(&record)?.as_slice())?;
+                }
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
     /// Count currently `Committed` placements marked `Draining` per owner account.
     pub fn draining_hosted_counts_by_owner(
         &self,
