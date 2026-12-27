@@ -604,3 +604,88 @@ async fn production_store_wave_failure_drains_siblings_and_restarts_with_every_o
     .await
     .unwrap();
 }
+
+// Windows cannot rename a folder while the store holds its lock file open.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partner_with_unplugged_hosting_drive_is_repaired_around_but_not_banned() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let mut hosts = Vec::new();
+        for entropy in 130..144 {
+            hosts.push(Disk::new(entropy).launch(false).await);
+        }
+        let owner = Disk::new(144).launch(false).await;
+        for host in &hosts {
+            owner_pool(&owner, host)
+                .await
+                .discover(host.peer())
+                .await
+                .unwrap();
+        }
+        let controller = file_controller(&owner).await;
+        let input = owner.disk.temp.path().join("unplugged.bin");
+        tokio::fs::write(&input, b"UNPLUGGED_PARTNER_DRIVE_".repeat(128))
+            .await
+            .unwrap();
+        let file = controller.upload_file(input).await.unwrap();
+        let version = owner
+            .db
+            .get_backup_intent(file)
+            .unwrap()
+            .unwrap()
+            .file_version_id;
+
+        let partner = &hosts[0];
+        let mounted = partner.disk.temp.path().join("hosted");
+        std::fs::rename(&mounted, partner.disk.temp.path().join("unplugged")).unwrap();
+        std::fs::create_dir(&mounted).unwrap();
+
+        let not_banned = || {
+            let now = crate::common::time::unix_timestamp().unwrap();
+            let stats = owner
+                .db
+                .get_peer(&partner.peer().to_bytes())
+                .unwrap()
+                .unwrap();
+            assert!(
+                !stats.is_cryptographically_banned(now),
+                "score={}",
+                stats.score
+            );
+            assert_eq!(stats.merkle_audits_fail + stats.full_fetch_audits_fail, 0);
+        };
+        crate::sentinel::Sentinel::new(
+            owner.db.clone(),
+            owner.network.handle.clone(),
+            owner.disk.config.clone(),
+        )
+        .with_identity_bundle(owner.disk.identity.clone())
+        .with_placement_pool(controller.placement_clients())
+        .with_durability_monitor(controller.durability_monitor())
+        .run_risk_based_audits(crate::common::time::unix_timestamp().unwrap())
+        .await;
+        not_banned();
+        let key = crate::metadata::repair_policy::RepairKey {
+            file,
+            version,
+            stripe: 0,
+        };
+        assert!(
+            owner.db.repair_job(key).unwrap().is_some(),
+            "the unreadable piece must be queued for replacement"
+        );
+
+        // The manual "check this file" path applies the same rule.
+        let audit = controller.audit_file(file).await.unwrap();
+        assert_eq!(audit.placements_failed, 1);
+        not_banned();
+
+        drop(controller);
+        owner.stop().await;
+        for host in hosts {
+            host.stop().await;
+        }
+    })
+    .await
+    .unwrap();
+}

@@ -440,3 +440,97 @@ async fn committed_missing_or_corrupt_objects_never_acquire_replacement_receipts
         corrupt_receipt
     );
 }
+
+fn audit_of(placement: crate::metadata::PlacementId) -> RequestOperation {
+    RequestOperation::Audit {
+        placement,
+        block_index: 0,
+        challenge: [83; 32],
+    }
+}
+
+// Windows cannot rename a folder while the store holds its lock file open.
+#[cfg(unix)]
+#[tokio::test]
+async fn unplugged_hosting_drive_answers_evicted_and_recovers_when_reconnected() {
+    let f = Fixture::new().await;
+    let token = session(&f.service, &f.owner).await;
+    let id = crate::metadata::PlacementId::random();
+    stored(store(&f, token, id, b"piece on a removable drive").await);
+
+    // Unmounting leaves an empty mount point behind while the node keeps running.
+    let mounted = f.temp.path().join("hosted");
+    let unplugged = f.temp.path().join("unplugged");
+    std::fs::rename(&mounted, &unplugged).unwrap();
+    std::fs::create_dir(&mounted).unwrap();
+
+    assert_error(
+        operation(&f.service, &f.owner, token, audit_of(id)).await,
+        RemoteError::Evicted,
+    );
+    assert_error(
+        operation(
+            &f.service,
+            &f.owner,
+            token,
+            RequestOperation::Get { placement: id },
+        )
+        .await,
+        RemoteError::Evicted,
+    );
+    // New pieces must not land in the empty mount point.
+    let other = crate::metadata::PlacementId::random();
+    assert!(matches!(
+        store(&f, token, other, b"must not reach the system disk")
+            .await
+            .control
+            .body,
+        ResponseOperation::Error { .. }
+    ));
+    assert_eq!(std::fs::read_dir(&mounted).unwrap().count(), 0);
+
+    std::fs::remove_dir(&mounted).unwrap();
+    std::fs::rename(&unplugged, &mounted).unwrap();
+    assert!(matches!(
+        operation(&f.service, &f.owner, token, audit_of(id))
+            .await
+            .control
+            .body,
+        ResponseOperation::Audit { .. }
+    ));
+}
+
+#[tokio::test]
+async fn hosting_drive_missing_at_startup_answers_evicted_but_one_missing_piece_does_not() {
+    let mut f = Fixture::new().await;
+    let token = session(&f.service, &f.owner).await;
+    let ids: Vec<_> = (0..4)
+        .map(|_| crate::metadata::PlacementId::random())
+        .collect();
+    for id in &ids {
+        stored(store(&f, token, *id, b"piece on a drive that will be lost").await);
+    }
+    // One missing piece on a working drive is still reported as missing.
+    f.service
+        .objects
+        .delete_for_owner(ids[0], f.owner.account().account_id())
+        .await
+        .unwrap();
+    f.restart().await;
+    let token = session(&f.service, &f.owner).await;
+    assert_error(
+        operation(&f.service, &f.owner, token, audit_of(ids[0])).await,
+        RemoteError::NotFound,
+    );
+
+    // The whole drive is gone at the next start, replaced by an empty folder.
+    std::fs::rename(f.temp.path().join("hosted"), f.temp.path().join("lost")).unwrap();
+    f.restart().await;
+    let token = session(&f.service, &f.owner).await;
+    for id in &ids {
+        assert_error(
+            operation(&f.service, &f.owner, token, audit_of(*id)).await,
+            RemoteError::Evicted,
+        );
+    }
+}
