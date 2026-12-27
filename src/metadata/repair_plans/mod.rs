@@ -551,9 +551,11 @@ impl MetadataDb {
             .ok_or_else(|| invalid("pending repair replacement not found for retarget"))?;
 
         let current = live_rows(&tx, claim.key, &backup)?;
+        // Pieces that this plan already published are safe on their new hosts, which have not failed.
         let target_indices: HashSet<_> = plan
             .replacements
             .iter()
+            .filter(|r| r.outcome == ReplacementOutcome::Pending)
             .map(|r| r.pending.shard_index)
             .collect();
         let failed_accounts: HashSet<_> = current

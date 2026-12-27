@@ -624,6 +624,87 @@ fn retarget_repair_replacement_preserves_created_at_and_commits_cleanly() {
 }
 
 #[test]
+fn a_resumed_repair_may_use_a_host_that_already_took_a_piece() {
+    use super::repair_plans::*;
+    let db = MetadataDb::open_in_memory(&Default::default()).unwrap();
+    let (key, rows) = repair_metadata_fixture(&db);
+    let config = crate::config::RepairConfig::default();
+    let intent = db.get_backup_intent(key.file).unwrap().unwrap();
+    db.record_repair_assessment(key, &repair_probes(&rows, 11, 100), 102, &config.policy)
+        .unwrap();
+    let queued = db.request_manual_repair(key, 110, &config.policy).unwrap();
+    let guard = db.repair_runtime.try_admit(key, 1).unwrap();
+    let claim = db
+        .claim_repair(&queued, &guard, 110, &config)
+        .unwrap()
+        .unwrap();
+    let [accepting, refusing] = [1u8, 2].map(|seed| {
+        let words = bip39::Mnemonic::from_entropy(&[seed; 32]).unwrap();
+        crate::identity::IdentityBundle::from_mnemonic(&words, 10).unwrap()
+    });
+    let on = |host: &crate::identity::IdentityBundle| PlacementHost {
+        account_id: host.account().account_id(),
+        device_peer_id: host.device_keypair().public().to_peer_id().to_bytes(),
+        addresses: vec!["/ip4/127.0.0.1/tcp/9001".into()],
+    };
+    let replacements = [(12, &accepting), (13, &refusing)]
+        .map(|(shard, host)| {
+            let pending = PlacementRecord {
+                id: PlacementId::random(),
+                state: PlacementState::Pending,
+                host: Some(on(host)),
+                receipt: None,
+                created_at: 110,
+                updated_at: 110,
+                ..rows[shard].clone()
+            };
+            RepairReplacement {
+                original: vec![rows[shard].clone()],
+                journal: JournalEntry {
+                    id: Uuid::new_v4(),
+                    owner_account_id: intent.owner_account_id,
+                    kind: JournalKind::Repair,
+                    state: JournalState::Prepared,
+                    revision: 0,
+                    created_at: 110,
+                    updated_at: 110,
+                    placements: vec![pending.id],
+                },
+                pending,
+                outcome: ReplacementOutcome::Pending,
+            }
+        })
+        .to_vec();
+    let plan = RepairPlan {
+        id: Uuid::new_v4(),
+        key,
+        backup: intent,
+        revision: 0,
+        created_at: 110,
+        updated_at: 110,
+        replacements,
+    };
+    db.prepare_repair_plan(&claim, &guard, &plan, 110, &config, false)
+        .unwrap();
+    let mut stored = commit_placement(plan.replacements[0].pending.clone(), &accepting);
+    stored.updated_at = 120;
+    db.commit_repair_replacement(&claim, &guard, plan.id, &stored, 120, &config.policy)
+        .unwrap();
+
+    // The other piece can go to the same host, but not back to the one that lost it.
+    let refused = plan.replacements[1].pending.id;
+    let failed = rows[13].host.clone().unwrap();
+    assert!(
+        db.retarget_repair_replacement(&claim, &guard, plan.id, refused, failed, 125)
+            .is_err()
+    );
+    let resumed = db
+        .retarget_repair_replacement(&claim, &guard, plan.id, refused, on(&accepting), 125)
+        .unwrap();
+    assert_eq!(resumed.replacements[1].pending.host, Some(on(&accepting)));
+}
+
+#[test]
 fn complete_healthy_repair_claim_abandons_plan_and_clears_job_and_pressure() {
     use super::repair_plans::*;
     use crate::config::RepairConfig;

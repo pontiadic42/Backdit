@@ -857,6 +857,10 @@ impl Controller {
             for orig in &r.original {
                 if let Some(h) = &orig.host {
                     used_accounts.insert(h.account_id);
+                    // The plan may be from an earlier attempt that found other pieces missing.
+                    if r.outcome == ReplacementOutcome::Pending {
+                        failed_accounts.insert(h.account_id);
+                    }
                 }
             }
         }
@@ -1135,7 +1139,7 @@ impl Controller {
                         device_peer_id: next_ep.peer.to_bytes(),
                         addresses: next_addrs,
                     };
-                    active_plan = self
+                    let retargeted = self
                         .metadata_work(move |db| {
                             db.retarget_repair_replacement(
                                 &retarget_claim,
@@ -1146,7 +1150,15 @@ impl Controller {
                                 retarget_now,
                             )
                         })
-                        .await?;
+                        .await;
+                    // Pieces that are already stored must still be recorded.
+                    active_plan = match retargeted {
+                        Ok(plan) => plan,
+                        Err(err) => {
+                            fatal_err = Some(err);
+                            break 'replacements;
+                        }
+                    };
                     rep = active_plan.replacements[rep_idx].clone();
                     tracing::info!(
                         ?key,
