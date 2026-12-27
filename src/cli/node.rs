@@ -17,6 +17,14 @@ use std::{sync::Arc, time::Duration};
 use tokio::{sync::RwLock, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
+/// Free disk space needed before a node with a failed metadata database starts again.
+const MIN_FREE_BYTES_TO_RESTART: u64 = 64 * 1024 * 1024;
+
+/// The metadata database stopped accepting writes; the node must be started again.
+#[derive(Debug, thiserror::Error)]
+#[error("The metadata database must be reopened after a disk error")]
+pub(super) struct MetadataReopenRequired;
+
 async fn ready_after(cancel: &CancellationToken, delay: Duration) -> bool {
     tokio::select! {
         biased;
@@ -513,6 +521,32 @@ async fn run_owned_node_with_tray(
             }
         });
     }
+    let reopen_metadata = CancellationToken::new();
+    {
+        let db = db.clone();
+        let data_dir = config.storage.data_dir.clone();
+        let stop = cancel.clone();
+        let reopen = reopen_metadata.clone();
+        tasks.spawn(async move {
+            let mut reported = false;
+            while ready_after(&stop, Duration::from_secs(5)).await {
+                if !db.needs_reopen() {
+                    continue;
+                }
+                if !reported {
+                    tracing::error!(
+                        path = %data_dir.display(),
+                        "Metadata could not be saved, probably because the disk is full; backups and restores continue once there is free space"
+                    );
+                    reported = true;
+                }
+                if fs2::available_space(&data_dir).is_ok_and(|b| b >= MIN_FREE_BYTES_TO_RESTART) {
+                    reopen.cancel();
+                    stop.cancel();
+                }
+            }
+        });
+    }
     tasks.spawn(backdit::security::periodic_self_check(
         backdit::security::DEFAULT_SELF_CHECK_INTERVAL,
         cancel.clone(),
@@ -590,17 +624,21 @@ async fn run_owned_node_with_tray(
     workers.drain(Duration::from_secs(30)).await?;
     let final_db = db.clone();
     let tracker = bandwidth_tracker.clone();
-    tokio::task::spawn_blocking(move || {
+    let flushed = tokio::task::spawn_blocking(move || {
         let now = backdit::common::time::unix_timestamp().unwrap_or(0);
         let _ = final_db.tick_bilateral_accrual(now);
         let _ = tracker.flush_to_db(&final_db, now);
         final_db.shutdown()
     })
-    .await??;
+    .await?;
     drop(controller);
     drop(handle);
     drop(store);
     drop(db);
+    if reopen_metadata.is_cancelled() {
+        return Err(MetadataReopenRequired.into());
+    }
+    flushed?;
     if let Some(error) = fatal.lock().unwrap_or_else(|e| e.into_inner()).take() {
         anyhow::bail!(error);
     }
