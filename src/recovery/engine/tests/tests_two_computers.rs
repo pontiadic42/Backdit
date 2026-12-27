@@ -12,6 +12,8 @@ struct Swarm {
     lose_capsule_replies: Arc<AtomicBool>,
     /// Hosts still advertise the root with this sequence but cannot hand it over.
     unreadable_sequence: Arc<AtomicU64>,
+    /// While set, hosts refuse every piece for lack of storage credit.
+    refuse_pieces: Arc<AtomicBool>,
     dir: tempfile::TempDir,
     now: u64,
 }
@@ -52,6 +54,7 @@ impl Swarm {
             hosts: Arc::new(hosts),
             lose_capsule_replies: Arc::default(),
             unreadable_sequence: Arc::default(),
+            refuse_pieces: Arc::default(),
             dir,
             now,
         }
@@ -66,6 +69,7 @@ impl Swarm {
         let hosts = Arc::clone(&self.hosts);
         let lose_replies = Arc::clone(&self.lose_capsule_replies);
         let unreadable = Arc::clone(&self.unreadable_sequence);
+        let refuse_pieces = Arc::clone(&self.refuse_pieces);
         let providers = peers.clone();
         tokio::spawn(async move {
             while let Some(command) = cmd_rx.recv().await {
@@ -79,8 +83,19 @@ impl Swarm {
                         let service = Arc::clone(&hosts[&peer]);
                         let lose_replies = Arc::clone(&lose_replies);
                         let unreadable = unreadable.load(Ordering::Relaxed);
+                        let refuse_pieces = refuse_pieces.load(Ordering::Relaxed);
                         tokio::spawn(async move {
                             let mut request = *request;
+                            if refuse_pieces
+                                && matches!(request.control.body, RequestOperation::Store { .. })
+                            {
+                                let _ =
+                                    response
+                                        .send(Err(crate::network::NetworkError::PlacementRejected(
+                                        crate::network::protocol::RemoteError::InsufficientCredit,
+                                    )));
+                                return;
+                            }
                             let lost = lose_replies.load(Ordering::Relaxed)
                                 && matches!(
                                     request.control.body,
@@ -320,6 +335,41 @@ async fn own_index_is_recognised_after_lost_replies_and_a_deliberately_old_resto
     // Choosing the older index also means it may replace the newer one.
     restored.add_file("four.txt");
     assert!(restored.publish().await.unwrap() > unreadable);
+}
+
+#[tokio::test]
+async fn an_index_inside_the_root_is_not_replaced_by_another_computer() {
+    let swarm = Swarm::new(380).await;
+    let first = swarm.computer(46, "first");
+    let second = swarm.computer(46, "second");
+    let config_dir = tempfile::tempdir().unwrap();
+    let account = first.identity.account().account_id();
+    let record =
+        crate::recovery::lost_database::PublishedIndexRecord::new(config_dir.path(), account);
+    swarm.refuse_pieces.store(true, Ordering::Relaxed);
+    first.add_file("first.txt");
+    first.publish().await.unwrap();
+    record.update(&first.db).unwrap();
+    first.add_file("more.txt");
+    first.publish().await.unwrap();
+
+    // The root lists no segments, which must not look like an index of the second computer.
+    second.add_file("second.txt");
+    for refuse in [true, false] {
+        swarm.refuse_pieces.store(refuse, Ordering::Relaxed);
+        assert!(matches!(
+            second.publish().await,
+            Err(RecoveryError::NewerIndexElsewhere { .. })
+        ));
+    }
+
+    // An installation that lost its database gets such an index back as well.
+    let lost = swarm.computer(46, "lost");
+    assert!(record.is_newer_than(&lost.db, swarm.now).unwrap());
+    lost.restore(Default::default()).await.unwrap();
+    assert!(lost.db.is_recovery_index_known().unwrap());
+    assert_eq!(lost.files(), ["first.txt", "more.txt"]);
+    lost.publish().await.unwrap();
 }
 
 #[tokio::test]

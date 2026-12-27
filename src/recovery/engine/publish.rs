@@ -1,5 +1,6 @@
 use super::*;
 use crate::metadata::HeldRecoveryPieces;
+use crate::metadata::LocalRecoveryState;
 use crate::recovery::segment::{
     ROOT_BODY_VERSION, RecoveryPublishConfig, RecoveryRootBody, SealedSegment,
     partition_payload_into_segments, seal_root_capsule, seal_segment, unseal_root_capsule,
@@ -370,7 +371,7 @@ async fn store_segment_erasure_coded_staged(
 /// Hosts keep only the capsule with the highest sequence, and sequences follow the clock, so
 /// whichever computer publishes last would replace the other's list of files. Hosts that do not
 /// answer in time are skipped: this protects the index without making them a requirement.
-async fn refuse_to_replace_newer_index(
+pub(super) async fn refuse_to_replace_newer_index(
     identity: &IdentityBundle,
     metadata: &MetadataDb,
     network: &NetworkHandle,
@@ -470,6 +471,24 @@ async fn refuse_to_replace_newer_index(
     }
 }
 
+/// Segments that this installation uploaded, also those of a publish that did not finish.
+pub(super) fn own_recovery_segments(
+    metadata: &MetadataDb,
+    state: &LocalRecoveryState,
+) -> Result<HashSet<Uuid>, RecoveryError> {
+    let mut own: HashSet<Uuid> = state
+        .active_segments
+        .iter()
+        .chain(&state.staged_segments)
+        .map(|segment| segment.segment_ref.segment_id)
+        .collect();
+    own.extend(
+        run_db_blocking(|| metadata.unfinished_recovery_segments())
+            .map_err(RecoveryError::MetadataError)?,
+    );
+    Ok(own)
+}
+
 /// Whether the root with this `header` refers to nothing but `own_segments`, or `None` if this
 /// host does not hand it over.
 ///
@@ -496,7 +515,7 @@ async fn holds_only_segments(
     Some(segments.all(|segment| own_segments.contains(&segment.segment_id)))
 }
 
-fn build_root_body(
+pub(super) fn build_root_body(
     owner: AccountId,
     sequence: u64,
     timestamp: u64,
@@ -611,7 +630,8 @@ pub async fn publish_recovery_capsule_with_config(
     prev_sequence: u64,
     publish_cfg: RecoveryPublishConfig,
 ) -> Result<u64, RecoveryError> {
-    publish_recovery_capsule_internal(
+    let replace_newer = publish_cfg.replace_newer_index;
+    let result = publish_recovery_capsule_internal(
         identity,
         metadata,
         network,
@@ -622,7 +642,29 @@ pub async fn publish_recovery_capsule_with_config(
         #[cfg(test)]
         None,
     )
+    .await;
+    let Err(error @ RecoveryError::InsufficientCreditOrHosts { .. }) = result else {
+        return result;
+    };
+    match super::inline::publish_inline_root(
+        identity,
+        metadata,
+        network,
+        clients,
+        target_hosts,
+        replace_newer,
+    )
     .await
+    {
+        Ok(sequence) => {
+            info!(%error, sequence, "Published the recovery index inside its root instead");
+            Ok(sequence)
+        }
+        Err(inline_error) => {
+            warn!(error = %inline_error, "Could not publish the recovery index inside its root");
+            Err(error)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -675,16 +717,7 @@ pub(super) async fn publish_recovery_capsule_internal(
         .max(local_state.last_published_sequence);
     let sequence = next_capsule_sequence(known_sequence);
     if !publish_cfg.replace_newer_index {
-        let mut own_segments: HashSet<Uuid> = local_state
-            .active_segments
-            .iter()
-            .chain(&local_state.staged_segments)
-            .map(|segment| segment.segment_ref.segment_id)
-            .collect();
-        own_segments.extend(
-            run_db_blocking(|| metadata.unfinished_recovery_segments())
-                .map_err(RecoveryError::MetadataError)?,
-        );
+        let own_segments = own_recovery_segments(metadata, &local_state)?;
         refuse_to_replace_newer_index(
             identity,
             metadata,

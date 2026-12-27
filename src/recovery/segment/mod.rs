@@ -44,6 +44,8 @@ pub const MAX_ROOT_CAPSULE_CIPHERTEXT_BYTES: usize = MAX_CAPSULE_CIPHERTEXT_BYTE
 pub const ROOT_BODY_VERSION: u32 = 1;
 /// Magic prefix separating root bodies from raw test/legacy payloads inside `RecoveryCapsule`.
 pub const ROOT_BODY_MAGIC: [u8; 8] = *b"BKDTRTB1";
+/// Magic prefix of a root body that carries the whole catalog instead of pointing to segments.
+pub const INLINE_ROOT_MAGIC: [u8; 8] = *b"BKDTRTB2";
 /// Domain separation for per-segment XChaCha20-Poly1305 encryption key derivation.
 pub const CAPSULE_SEGMENT_KEY_DOMAIN_STR: &str = "backdit/recovery-segment-key/v1";
 pub const CAPSULE_SEGMENT_KEY_DOMAIN: &[u8] = CAPSULE_SEGMENT_KEY_DOMAIN_STR.as_bytes();
@@ -394,6 +396,54 @@ pub fn seal_root_capsule(
     prev_sequence: u64,
     prev_capsule_hash: [u8; 32],
 ) -> Result<RecoveryRootCapsule, RecoveryError> {
+    let framed = frame_root(&ROOT_BODY_MAGIC, body)?;
+    seal_framed_root(
+        body,
+        framed,
+        account,
+        sequence,
+        prev_sequence,
+        prev_capsule_hash,
+    )
+}
+
+/// Like [`seal_root_capsule`], but the root carries the whole `catalog` itself. Used when hosts
+/// have no storage credit left for segments. Fails if the result exceeds the 1 MiB limit.
+pub fn seal_inline_root_capsule(
+    body: &RecoveryRootBody,
+    catalog: &SegmentPayload,
+    account: &AccountKeys,
+    sequence: u64,
+    prev_sequence: u64,
+    prev_capsule_hash: [u8; 32],
+) -> Result<RecoveryRootCapsule, RecoveryError> {
+    let framed = frame_root(&INLINE_ROOT_MAGIC, &(body, catalog))?;
+    seal_framed_root(
+        body,
+        framed,
+        account,
+        sequence,
+        prev_sequence,
+        prev_capsule_hash,
+    )
+}
+
+fn frame_root<T: Serialize>(magic: &[u8], content: &T) -> Result<Vec<u8>, RecoveryError> {
+    let encoded = postcard_encode(content)?;
+    let mut framed = Vec::with_capacity(magic.len() + encoded.len());
+    framed.extend_from_slice(magic);
+    framed.extend_from_slice(&encoded);
+    Ok(framed)
+}
+
+fn seal_framed_root(
+    body: &RecoveryRootBody,
+    framed: Vec<u8>,
+    account: &AccountKeys,
+    sequence: u64,
+    prev_sequence: u64,
+    prev_capsule_hash: [u8; 32],
+) -> Result<RecoveryRootCapsule, RecoveryError> {
     if body.format_version != ROOT_BODY_VERSION
         || body.account_id != account.account_id()
         || body.sequence != sequence
@@ -413,10 +463,6 @@ pub fn seal_root_capsule(
         ));
     }
 
-    let encoded_body = postcard_encode(body)?;
-    let mut framed = Vec::with_capacity(ROOT_BODY_MAGIC.len() + encoded_body.len());
-    framed.extend_from_slice(&ROOT_BODY_MAGIC);
-    framed.extend_from_slice(&encoded_body);
     let compressed = zstd::encode_all(framed.as_slice(), 3)
         .map_err(|e| RecoveryError::EncryptionError(e.to_string()))?;
 
@@ -477,12 +523,30 @@ pub fn seal_root_capsule(
 /// Verifies header signature, BLAKE3 commitment, AEAD tag, and decodes a `RecoveryRootBody`,
 /// honoring `allow_degraded_hosts` to match the publisher's `< 14`-peer switch (`false` enforces
 /// strict 14 distinct `AccountId`s per segment).
+///
+/// Refuses a root that carries a catalog, so that no caller takes its segments for the whole index.
 pub fn unseal_root_capsule(
     header: &RecoveryCapsuleHeader,
     ciphertext: &[u8],
     account: &AccountKeys,
     allow_degraded_hosts: bool,
 ) -> Result<RecoveryRootBody, RecoveryError> {
+    match unseal_root_and_catalog(header, ciphertext, account, allow_degraded_hosts)? {
+        (body, None) => Ok(body),
+        (_, Some(_)) => Err(RecoveryError::InvalidBackup(
+            "This root capsule carries a catalog besides its segments".into(),
+        )),
+    }
+}
+
+/// Like [`unseal_root_capsule`], but accepts and returns the catalog of a root made by
+/// [`seal_inline_root_capsule`].
+pub fn unseal_root_and_catalog(
+    header: &RecoveryCapsuleHeader,
+    ciphertext: &[u8],
+    account: &AccountKeys,
+    allow_degraded_hosts: bool,
+) -> Result<(RecoveryRootBody, Option<SegmentPayload>), RecoveryError> {
     if header.subtype != crate::recovery::capsule::CAPSULE_SUBTYPE_ROOT {
         return Err(RecoveryError::InvalidBackup(
             "Root capsule subtype mismatch (expected root)".into(),
@@ -526,14 +590,18 @@ pub fn unseal_root_capsule(
         )
         .map_err(|e| RecoveryError::DecryptionError(e.to_string()))?;
     let framed = zstd_decompress_bounded(&compressed, MAX_SEGMENT_UNCOMPRESSED_BYTES)?;
-    if !framed.starts_with(&ROOT_BODY_MAGIC) {
+    let (body, catalog) = if let Some(encoded) = framed.strip_prefix(&ROOT_BODY_MAGIC) {
+        (postcard_decode(encoded)?, None)
+    } else if let Some(encoded) = framed.strip_prefix(&INLINE_ROOT_MAGIC) {
+        let (body, catalog): (RecoveryRootBody, SegmentPayload) = postcard_decode(encoded)?;
+        (body, Some(catalog))
+    } else {
         return Err(RecoveryError::InvalidBackup(
             "Unsupported recovery capsule format (expected RecoveryRootBody)".into(),
         ));
-    }
-    let body: RecoveryRootBody = postcard_decode(&framed[ROOT_BODY_MAGIC.len()..])?;
+    };
     body.validate(header, allow_degraded_hosts)?;
-    Ok(body)
+    Ok((body, catalog))
 }
 
 #[cfg(test)]
@@ -607,5 +675,26 @@ mod v0111_switch_parity_tests {
         let full_decoded = unseal_root_capsule(&full.header, &full.ciphertext, &account, false)
             .expect("strict decoder must accept 14 distinct accounts");
         assert_eq!(full_decoded.host_directory.len(), TOTAL_SHARDS);
+    }
+
+    #[test]
+    fn a_catalog_inside_the_root_is_never_dropped_silently() {
+        let m = bip39::Mnemonic::from_entropy(&[78u8; 32]).unwrap();
+        let account = AccountKeys::from_mnemonic(&m).unwrap();
+        let body = RecoveryRootBody {
+            format_version: ROOT_BODY_VERSION,
+            account_id: account.account_id(),
+            sequence: 42,
+            timestamp: 1_700_000_000,
+            host_directory: Vec::new(),
+            segments: Vec::new(),
+        };
+        let root =
+            seal_inline_root_capsule(&body, &SegmentPayload::empty(), &account, 42, 0, [0; 32])
+                .unwrap();
+        assert!(unseal_root_capsule(&root.header, &root.ciphertext, &account, true).is_err());
+        let (_, catalog) =
+            unseal_root_and_catalog(&root.header, &root.ciphertext, &account, true).unwrap();
+        assert!(catalog.is_some());
     }
 }
