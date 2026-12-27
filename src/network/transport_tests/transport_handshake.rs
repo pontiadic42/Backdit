@@ -1,5 +1,52 @@
 use super::*;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_batch_pack_member_with_a_long_name_restores_to_that_name() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let host = Disk::new(177).launch(true).await;
+        let owner = private_owner_disk(178, &host).launch(true).await;
+        owner_pool(&owner, &host)
+            .await
+            .discover(host.peer())
+            .await
+            .unwrap();
+        let controller = file_controller(&owner).await;
+        let name = format!("{}.txt", "n".repeat(236));
+        let source = owner.disk.temp.path().join(&name);
+        std::fs::write(&source, b"long name").unwrap();
+        let mut builder = crate::controller::packs::PackBuilder::new(&controller)
+            .await
+            .unwrap();
+        builder.append_path(&source, name.clone()).await.unwrap();
+        let (mut staged, record) = builder.seal(&controller).await.unwrap();
+        staged.hand_off();
+        let member = record.member_ids[0];
+        controller
+            .upload_pack_file(staged.path().to_path_buf(), record)
+            .await
+            .unwrap();
+        let _ = staged.settle().await;
+        drop(staged);
+
+        let target = tempfile::tempdir().unwrap();
+        let output = target.path().join(&name);
+        // The second restore replaces the first, which must not need a longer name either.
+        for _ in 0..2 {
+            controller
+                .download_file(member, output.clone())
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(&output).unwrap(), b"long name");
+        }
+        assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 1);
+        drop(controller);
+        owner.stop().await;
+        host.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn production_v2_tcp_store_get_delete_owner_restore_and_plaintext_artifact_scan() {
     tokio::time::timeout(Duration::from_secs(30), exercise(true))

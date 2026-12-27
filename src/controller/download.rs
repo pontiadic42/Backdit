@@ -9,7 +9,6 @@ use tokio::io::AsyncWriteExt;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::common::fs::sibling_temp_name;
 use crate::config::{NetworkMode, REPAIR_THRESHOLD, TOTAL_SHARDS};
 use crate::metadata::{FileManifest, TransferDirection, TransferProgress, TransferStatus};
 use crate::vault::{self, ChunkManifest, Shard};
@@ -168,7 +167,10 @@ impl Controller {
             .unwrap_or_else(|| PathBuf::from("."));
         tokio::fs::create_dir_all(&parent).await.ok();
 
-        let tmp_path = parent.join(sibling_temp_name(output_path, "partial"));
+        let tmp_path = crate::common::fs::sibling_with_suffix(
+            output_path,
+            &format!(".partial.{}", Uuid::new_v4()),
+        );
 
         // Open temp output file (create_new to avoid clobbering an existing partial;
         // owner-only 0o600 on Unix so decrypted plaintext is never world-readable).
