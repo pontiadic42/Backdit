@@ -292,19 +292,21 @@ impl PeerStats {
     }
 
     /// Timestamp from which offline time is counted, or `None` when offline detection does not
-    /// apply to this peer yet.
+    /// apply to this peer.
+    ///
+    /// It applies only while the latest audit failed to reach the peer. An old last pass alone
+    /// may just mean that our own node was off or its audits were paused. Peers we never audited
+    /// (e.g. only discovered via the DHT) stay exempt too.
     ///
     /// The last passed audit is canonical. A host that took our pieces but vanished before
-    /// passing its first audit has none, so its last contact counts once an audit has failed to
-    /// reach it. Peers we never audited (e.g. only discovered via the DHT) stay exempt.
+    /// passing its first audit has none, so its last contact counts instead.
     pub fn offline_baseline(&self) -> Option<u64> {
-        if self.last_successful_audit > 0 {
-            Some(self.last_successful_audit)
-        } else if self.is_currently_unreachable && self.last_seen > 0 {
-            Some(self.last_seen)
-        } else {
-            None
+        if !self.is_currently_unreachable {
+            return None;
         }
+        [self.last_successful_audit, self.last_seen]
+            .into_iter()
+            .find(|&at| at > 0)
     }
 
     /// Returns true if peer is offline based on liveness signals.

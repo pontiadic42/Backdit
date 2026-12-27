@@ -31,7 +31,7 @@ fn compute_next_offline_check_due(stats: &PeerStats, now: u64) -> u64 {
         return u64::MAX;
     }
 
-    // Offline-bans are suppressed for peers we never tried to audit.
+    // Offline-bans are suppressed unless the latest audit failed to reach the peer.
     let Some(baseline) = stats.offline_baseline() else {
         return u64::MAX;
     };
