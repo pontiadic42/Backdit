@@ -143,9 +143,12 @@ pub(crate) enum PlannerError {
 
 /// Demand tracks verified distinct pieces, never receipts, starts or duplicates.
 /// One extra piece is allowed subject to the shared eight-operation ceiling.
-/// A stalled request can be canceled to make room; cancellation is not host blame.
+/// A stalled request can be canceled to make room for an untried candidate, and
+/// only then: a slow transfer beats none. Cancellation is not host blame, so the
+/// canceled candidate stays available as a last resort.
 pub(crate) struct RetrievalPlanner<K> {
     pending: Vec<Candidate<K>>,
+    stalled: HashSet<usize>,
     active: HashMap<usize, Active<K>>,
     complete: HashSet<usize>,
     remaining: usize,
@@ -165,6 +168,7 @@ impl<K: Eq + Hash + Clone> RetrievalPlanner<K> {
         }
         Ok(Self {
             pending: candidates,
+            stalled: HashSet::new(),
             active: HashMap::new(),
             complete: HashSet::new(),
             remaining: needed,
@@ -184,6 +188,7 @@ impl<K: Eq + Hash + Clone> RetrievalPlanner<K> {
             .filter(|candidate| self.eligible(candidate))
             .min_by_key(|candidate| {
                 (
+                    self.stalled.contains(&candidate.token),
                     self.active
                         .values()
                         .any(|active| active.candidate.account == candidate.account),
@@ -252,6 +257,29 @@ impl<K: Eq + Hash + Clone> RetrievalPlanner<K> {
         Some(active.candidate)
     }
 
+    /// Give up a stalled request's slot without discarding its candidate.
+    pub(crate) fn stall(&mut self, token: usize) {
+        if let Some(active) = self.active.remove(&token) {
+            self.stalled.insert(token);
+            self.pending.push(active.candidate);
+        }
+    }
+
+    /// Whether canceling `token` would let a candidate that has not stalled start.
+    fn has_untried_replacement(&self, token: usize) -> bool {
+        self.pending.iter().any(|candidate| {
+            !self.stalled.contains(&candidate.token)
+                && !self.complete.contains(&candidate.piece)
+                && !self.active.iter().any(|(other, active)| {
+                    *other != token
+                        && (active.candidate.piece == candidate.piece
+                            || active.candidate.host == candidate.host)
+                })
+        })
+    }
+
+    /// The next request to cancel, and when. Each cancellation retires a distinct
+    /// untried candidate or an excess request, so a restore cannot cycle forever.
     pub(crate) fn next_stall(
         &self,
         quality: &RetrievalQuality<K>,
@@ -259,6 +287,7 @@ impl<K: Eq + Hash + Clone> RetrievalPlanner<K> {
     ) -> Option<(usize, Instant)> {
         self.active
             .iter()
+            .filter(|(token, _)| self.has_untried_replacement(**token))
             .filter_map(|(token, active)| {
                 active.started.map(|started| {
                     (
@@ -313,6 +342,40 @@ mod tests {
         planner.admitted(0, admitted + Duration::from_secs(1));
         assert!(planner.next_stall(&quality, admitted).is_none());
         assert!(planner.next(&quality, admitted).is_some());
+    }
+
+    #[test]
+    fn stalled_requests_are_only_canceled_for_untried_candidates_and_stay_available() {
+        let now = Instant::now();
+        let quality = RetrievalQuality::default();
+        let mut planner = RetrievalPlanner::new(fourteen(), 8).unwrap();
+        while let Some(token) = planner.next(&quality, now) {
+            planner.start(token, now).unwrap();
+        }
+        // Five spare candidates allow exactly five cancellations.
+        let later = now + MIN_STALL;
+        for fresh in 9..14 {
+            let (token, deadline) = planner.next_stall(&quality, later).unwrap();
+            assert_eq!(deadline, later);
+            planner.stall(token);
+            assert_eq!(planner.next(&quality, later), Some(fresh));
+            planner.start(fresh, later).unwrap();
+        }
+        assert!(planner.next_stall(&quality, later).is_none());
+        assert_eq!(planner.active.len(), 9);
+        assert_eq!(planner.next(&quality, later), None);
+
+        // Real failures fall back to a candidate that was merely slow.
+        planner.finish(13, false).unwrap();
+        planner.finish(12, false).unwrap();
+        for expected in [0, 1] {
+            assert_eq!(planner.next(&quality, later), Some(expected));
+            planner.start(expected, later).unwrap();
+        }
+        for token in [0, 1, 5, 6, 7, 8, 9, 10] {
+            planner.finish(token, true).unwrap();
+        }
+        assert_eq!(planner.remaining(), 0);
     }
 
     #[test]
