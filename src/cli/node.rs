@@ -64,6 +64,14 @@ async fn run_owned_node_with_tray(
     let mut tasks = JoinSet::new();
     let fatal = Arc::new(std::sync::Mutex::new(None::<String>));
 
+    match backdit::storage::space_reserve::release_if_low(&config.storage.data_dir) {
+        Ok(true) => tracing::error!(
+            path = %config.storage.data_dir.display(),
+            "The disk is full; using reserved space to start. Free some space soon, because backups cannot be saved"
+        ),
+        Ok(false) => {}
+        Err(error) => tracing::warn!(%error, "Could not check for free disk space"),
+    }
     // Finish fallible disk/token setup before starting any network producers.
     let token = ApiToken::load_or_create_at(
         &runtime_config
@@ -222,6 +230,21 @@ async fn run_owned_node_with_tray(
     let gc = GarbageCollector::new(db.clone(), hosted_store.clone());
     let gc_cancel = cancel.clone();
     tasks.spawn(gc.run_with_cancellation(gc_cancel));
+    {
+        let data_dir = config.storage.data_dir.clone();
+        let stop = cancel.clone();
+        tasks.spawn(async move {
+            while ready_after(&stop, Duration::from_secs(60)).await {
+                let dir = data_dir.clone();
+                let kept = tokio::task::spawn_blocking(move || {
+                    backdit::storage::space_reserve::replenish(&dir)
+                });
+                if let Ok(Err(error)) = kept.await {
+                    tracing::debug!(%error, "Could not reserve disk space");
+                }
+            }
+        });
+    }
 
     let sentinel = Sentinel::new(db.clone(), handle.clone(), runtime_config.clone())
         .with_identity_bundle(bundle.clone())

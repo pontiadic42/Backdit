@@ -79,7 +79,8 @@ impl ApiToken {
             .truncate(false)
             .open(lock_path)?;
         lock.lock_exclusive()?;
-        let token = if path.exists() {
+        let existing = path.exists();
+        let token = if existing {
             if std::fs::metadata(path)?.len() > 128 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -99,8 +100,14 @@ impl ApiToken {
             Self::generate()
         };
         // Preserve its value while applying creation-time private permissions
-        // to tokens written by older installations.
-        token.save_to_file(path)?;
+        // to tokens written by older installations. A full disk must not stop the app
+        // from starting with the token it already has.
+        if let Err(error) = token.save_to_file(path) {
+            if !existing {
+                return Err(error);
+            }
+            tracing::warn!(%error, "Could not rewrite the API token file; using the existing token");
+        }
         Ok(token)
     }
 
