@@ -573,8 +573,18 @@ async fn http_byte_range_download_200_206_and_416() {
 
 /// A download is dropped when the browser tab closes, and cut off when Backdit stops. Neither may
 /// leave an entry that looks like a download still running.
-#[tokio::test]
-async fn interrupted_downloads_are_shown_as_failed() {
+#[test]
+fn interrupted_downloads_are_shown_as_failed() {
+    // A single thread for disk work, so that the test can hold a download at its first step.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(interrupted_downloads());
+}
+
+async fn interrupted_downloads() {
     use crate::metadata::{FileManifest, FileStorage, StripeProfile, TransferStatus};
 
     let (temp, state, _token, _app, workers) = make_test_api_with_controller(false).await;
@@ -592,6 +602,8 @@ async fn interrupted_downloads_are_shown_as_failed() {
     };
     state.db.put_file(&manifest).unwrap();
     let controller = state.controller.read().await.clone().unwrap();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let disk = tokio::task::spawn_blocking(move || held.recv());
     {
         let mut download = std::pin::pin!(
             controller.download_file(manifest.id, temp.path().join("restored/holiday.jpg"))
@@ -602,6 +614,8 @@ async fn interrupted_downloads_are_shown_as_failed() {
             TransferStatus::InProgress
         );
     }
+    release.send(()).unwrap();
+    disk.await.unwrap().unwrap();
     let stopped = state.db.list_all_transfers().unwrap().remove(0);
     assert_eq!(stopped.status, TransferStatus::Failed);
     assert!(stopped.error.is_some());
