@@ -148,6 +148,28 @@ async fn sentinel_risk_audits_populate_stats_hosts_health_and_audit_coverage() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_without_any_connection_does_not_judge_others_as_offline() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let host = Disk::new(163).launch(false).await;
+        let owner = Disk::new(164).launch(false).await;
+        let sentinel = crate::sentinel::Sentinel::new(
+            owner.db.clone(),
+            owner.network.handle.clone(),
+            owner.disk.config.clone(),
+        );
+        assert!(!sentinel.own_node_is_connected().await);
+        owner_pool(&owner, &host).await;
+        assert!(sentinel.own_node_is_connected().await);
+
+        drop(sentinel);
+        owner.stop().await;
+        host.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sentinel_risk_audits_penalize_and_enqueue_repair_on_missing_or_corrupt_shard() {
     tokio::time::timeout(Duration::from_secs(180), async {
         let mut hosts = Vec::new();
