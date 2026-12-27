@@ -34,7 +34,9 @@ async fn test_publish_recovery_capsule_bounded_to_24_replicas_with_200_peers() {
     }
     let mock_hosts = Arc::new(mock_hosts);
 
-    let store_attempts = Arc::new(AtomicUsize::new(0));
+    // Attempts per capsule sequence. A publish stops waiting once enough hosts confirm, so its last
+    // requests can still reach a host after it returns, and must not count towards the next one.
+    let store_attempts: Arc<StdMutex<HashMap<u64, usize>>> = Arc::default();
     let in_flight = Arc::new(AtomicUsize::new(0));
     let max_in_flight = Arc::new(AtomicUsize::new(0));
     let start_providing_calls = Arc::new(AtomicUsize::new(0));
@@ -226,7 +228,15 @@ async fn test_publish_recovery_capsule_bounded_to_24_replicas_with_200_peers() {
                                 }
                             }
                             RequestOperation::StoreCapsule { locator, .. } => {
-                                attempts.fetch_add(1, Ordering::Relaxed);
+                                let capsule = crate::recovery::RecoveryCapsule::decode(
+                                    request.payload.as_ref().expect("capsule bytes").as_slice(),
+                                )
+                                .unwrap();
+                                *attempts
+                                    .lock()
+                                    .unwrap()
+                                    .entry(capsule.header.sequence)
+                                    .or_default() += 1;
                                 let active = in_flight.fetch_add(1, Ordering::AcqRel) + 1;
                                 server_update_max(&max_in_flight, active);
                                 tokio::time::sleep(std::time::Duration::from_millis(8)).await;
@@ -271,7 +281,7 @@ async fn test_publish_recovery_capsule_bounded_to_24_replicas_with_200_peers() {
         .await
         .unwrap();
 
-    let attempts_1 = store_attempts.load(Ordering::Relaxed);
+    let attempts_1 = store_attempts.lock().unwrap()[&seq1];
     let peak_concurrency = max_in_flight.load(Ordering::Relaxed);
     let replicas_1 = db.get_recovery_replicas().unwrap();
 
@@ -302,14 +312,13 @@ async fn test_publish_recovery_capsule_bounded_to_24_replicas_with_200_peers() {
         .lock()
         .unwrap()
         .extend(decayed.iter().copied());
-    store_attempts.store(0, Ordering::Relaxed);
     db.set_capsule_dirty(true).unwrap();
 
     let seq2 = publish_recovery_capsule(&owner, &db, &network, &connected_peers, seq1)
         .await
         .unwrap();
     assert!(seq2 > seq1);
-    let attempts_2 = store_attempts.load(Ordering::Relaxed);
+    let attempts_2 = store_attempts.lock().unwrap()[&seq2];
     let replicas_2 = db.get_recovery_replicas().unwrap();
     assert!(attempts_2 <= MAX_CAPSULE_REPLICAS);
     assert_eq!(replicas_2.len(), TARGET_CONFIRMED_REPLICAS);
