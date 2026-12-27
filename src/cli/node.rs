@@ -13,7 +13,7 @@ use backdit::{
     sentinel::Sentinel,
     workers::WorkerSet,
 };
-use std::{sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{sync::RwLock, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
@@ -22,6 +22,38 @@ async fn ready_after(cancel: &CancellationToken, delay: Duration) -> bool {
         biased;
         _ = cancel.cancelled() => false,
         _ = tokio::time::sleep(delay) => true,
+    }
+}
+
+/// Renew the device certificate of a running node before it expires. Without a valid one every
+/// peer refuses this device, and it can neither host, check, repair nor restore.
+async fn keep_certificate_valid(
+    bundle: Arc<IdentityBundle>,
+    path: PathBuf,
+    stop: CancellationToken,
+) {
+    loop {
+        match backdit::common::time::unix_timestamp() {
+            // A certificate from the future was issued before the system clock was set back.
+            Ok(now)
+                if bundle.certificate_expires_soon(now) || now < bundle.certificate().issued_at =>
+            {
+                match bundle
+                    .renew_device_certificate(now)
+                    .and_then(|()| bundle.save(&path))
+                {
+                    Ok(()) => tracing::info!("Renewed the device certificate"),
+                    Err(error) => {
+                        tracing::warn!(%error, "Could not renew and save the device certificate")
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "Could not check the device certificate"),
+        }
+        if !ready_after(&stop, Duration::from_secs(60 * 60)).await {
+            return;
+        }
     }
 }
 
@@ -461,6 +493,11 @@ async fn run_owned_node_with_tray(
             }
         });
     }
+    tasks.spawn(keep_certificate_valid(
+        bundle.clone(),
+        runtime_config.path().with_file_name("identity.bundle"),
+        cancel.clone(),
+    ));
     tasks.spawn(backdit::security::periodic_self_check(
         backdit::security::DEFAULT_SELF_CHECK_INTERVAL,
         cancel.clone(),
@@ -807,6 +844,38 @@ mod tests {
             .drain(Duration::from_secs(10))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn running_node_renews_and_saves_an_expiring_certificate() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("identity.bundle");
+        let words = backdit::identity::generate_mnemonic().unwrap();
+        let now = backdit::common::time::unix_timestamp().unwrap();
+        let year = backdit::device::DEFAULT_CERTIFICATE_LIFETIME;
+        for issued_at in [now + 60 - year, now + year] {
+            let bundle = Arc::new(IdentityBundle::from_mnemonic(&words, issued_at).unwrap());
+            bundle.save(&path).unwrap();
+            let stop = CancellationToken::new();
+            let task = tokio::spawn(keep_certificate_valid(
+                bundle.clone(),
+                path.clone(),
+                stop.clone(),
+            ));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while IdentityBundle::load(&path).unwrap().certificate().issued_at == issued_at {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let renewed = bundle.certificate();
+            assert_eq!(IdentityBundle::load(&path).unwrap().certificate(), renewed);
+            assert!(renewed.issued_at >= now && renewed.issued_at < now + 60);
+            assert!(!bundle.certificate_expires_soon(now));
+            stop.cancel();
+            task.await.unwrap();
+        }
     }
 
     #[test]

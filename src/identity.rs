@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::{
     io::Read,
     path::{Path, PathBuf},
+    sync::{Arc, RwLock},
 };
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -21,6 +22,8 @@ const BUNDLE_VERSION: u16 = 2;
 const MAX_BUNDLE_SIZE: usize = 16 * 1024;
 const MAX_DEVICE_KEY_SIZE: usize = 512;
 const MAX_CERTIFICATE_SIZE: usize = 8 * 1024;
+/// Renew this long before expiry, so that the device is never without a valid certificate.
+const CERTIFICATE_RENEWAL_WINDOW: u64 = 30 * 24 * 60 * 60;
 
 #[derive(Error, Debug)]
 #[non_exhaustive]
@@ -73,7 +76,8 @@ pub fn parse_mnemonic(phrase: &str) -> Result<Mnemonic, IdentityError> {
 pub struct IdentityBundle {
     account: AccountKeys,
     device: Keypair,
-    certificate: DeviceCertificate,
+    /// Shared by clones, so that a renewal reaches every user of a running node.
+    certificate: Arc<RwLock<Arc<DeviceCertificate>>>,
 }
 
 impl std::fmt::Debug for IdentityBundle {
@@ -91,18 +95,14 @@ impl IdentityBundle {
         Self {
             account,
             device,
-            certificate,
+            certificate: Arc::new(RwLock::new(Arc::new(certificate))),
         }
     }
     pub fn from_mnemonic(mnemonic: &Mnemonic, now: u64) -> Result<Self, IdentityError> {
         let account = AccountKeys::from_mnemonic(mnemonic)?;
         let device = Keypair::generate_ed25519();
         let certificate = DeviceCertificate::issue(&account, &device, now)?;
-        Ok(Self {
-            account,
-            device,
-            certificate,
-        })
+        Ok(Self::new(account, device, certificate))
     }
 
     pub fn account(&self) -> &AccountKeys {
@@ -111,13 +111,22 @@ impl IdentityBundle {
     pub fn device_keypair(&self) -> &Keypair {
         &self.device
     }
-    pub fn certificate(&self) -> &DeviceCertificate {
-        &self.certificate
+    pub fn certificate(&self) -> Arc<DeviceCertificate> {
+        self.certificate
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// True once the certificate has expired or is close to it.
+    pub fn certificate_expires_soon(&self, now: u64) -> bool {
+        now.saturating_add(CERTIFICATE_RENEWAL_WINDOW) >= self.certificate().expires_at
     }
 
     /// Local renewal is explicit; it preserves the device and stable account.
-    pub fn renew_device_certificate(&mut self, now: u64) -> Result<(), IdentityError> {
-        self.certificate = DeviceCertificate::issue(&self.account, &self.device, now)?;
+    pub fn renew_device_certificate(&self, now: u64) -> Result<(), IdentityError> {
+        let renewed = Arc::new(DeviceCertificate::issue(&self.account, &self.device, now)?);
+        *self.certificate.write().unwrap_or_else(|e| e.into_inner()) = renewed;
         Ok(())
     }
 
@@ -126,10 +135,10 @@ impl IdentityBundle {
             .public()
             .try_into_ed25519()
             .map_err(|_| IdentityError::InvalidDeviceKey)?;
-        self.certificate
+        let certificate = self.certificate();
+        certificate
             .validate_binding(self.account.account_id(), self.device.public().to_peer_id())?;
-        if self.certificate.storage_recipient_public_key != self.account.storage_recipient_public()
-        {
+        if certificate.storage_recipient_public_key != self.account.storage_recipient_public() {
             return Err(IdentityError::InvalidBundle);
         }
         Ok(())
@@ -145,8 +154,8 @@ impl IdentityBundle {
                 .to_protobuf_encoding()
                 .map_err(|_| IdentityError::InvalidDeviceKey)?,
         );
-        let certificate =
-            serde_json::to_vec(&self.certificate).map_err(|_| IdentityError::InvalidCertificate)?;
+        let certificate = serde_json::to_vec(&*self.certificate())
+            .map_err(|_| IdentityError::InvalidCertificate)?;
         if device.len() > MAX_DEVICE_KEY_SIZE || certificate.len() > MAX_CERTIFICATE_SIZE {
             return Err(IdentityError::InvalidBundle);
         }
@@ -236,11 +245,7 @@ impl IdentityBundle {
         if !input.is_empty() {
             return Err(IdentityError::InvalidBundle);
         }
-        let bundle = Self {
-            account,
-            device,
-            certificate,
-        };
+        let bundle = Self::new(account, device, certificate);
         bundle.validate_consistency()?;
         Ok(bundle)
     }
@@ -281,7 +286,7 @@ mod tests {
             restored.device.public().to_peer_id()
         );
         first
-            .certificate
+            .certificate()
             .authorize(
                 first.account.account_id(),
                 first.device.public().to_peer_id(),
@@ -297,19 +302,19 @@ mod tests {
         let path = directory.path().join("identity.bundle");
         let original = IdentityBundle::from_mnemonic(&fixture(), 100).unwrap();
         original.save(&path).unwrap();
-        let mut loaded = IdentityBundle::load(&path).unwrap();
+        let loaded = IdentityBundle::load(&path).unwrap();
         assert_eq!(loaded.account.material(), original.account.material());
         assert_eq!(loaded.device.public(), original.device.public());
-        assert_eq!(loaded.certificate, original.certificate);
+        assert_eq!(loaded.certificate(), original.certificate());
         loaded
-            .renew_device_certificate(original.certificate.expires_at)
+            .renew_device_certificate(original.certificate().expires_at)
             .unwrap();
-        assert_ne!(loaded.certificate.serial, original.certificate.serial);
+        assert_ne!(loaded.certificate().serial, original.certificate().serial);
         assert_eq!(loaded.device.public(), original.device.public());
         loaded.save(&path).unwrap();
         assert_eq!(
-            IdentityBundle::load(&path).unwrap().certificate,
-            loaded.certificate
+            IdentityBundle::load(&path).unwrap().certificate(),
+            loaded.certificate()
         );
         #[cfg(unix)]
         {

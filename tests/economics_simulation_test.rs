@@ -284,7 +284,7 @@ fn make_test_receipt(
             store_fingerprint,
         },
         now,
-        host_bundle.certificate(),
+        &host_bundle.certificate(),
         host_bundle.device_keypair(),
     )
     .unwrap()

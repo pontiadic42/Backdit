@@ -30,7 +30,7 @@ async fn put_committed_test_placement(
     let receipt = StorageReceipt::sign(
         binding,
         stored_at,
-        host.certificate(),
+        &host.certificate(),
         host.device_keypair(),
     )
     .unwrap();

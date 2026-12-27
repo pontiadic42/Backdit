@@ -129,7 +129,7 @@ async fn test_disaster_recovery_end_to_end_with_stale_and_offline_replicas() {
             ),
         },
         now,
-        host_identity.certificate(),
+        &host_identity.certificate(),
         host_identity.device_keypair(),
     )
     .unwrap();

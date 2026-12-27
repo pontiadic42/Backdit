@@ -371,7 +371,7 @@ pub(super) fn commit_placement(
                 ),
             },
             20,
-            key.certificate(),
+            &key.certificate(),
             key.device_keypair(),
         )
         .unwrap(),
@@ -577,7 +577,7 @@ fn v2_signed_receipt_binds_object_and_authorized_host() {
             store_fingerprint: [43; 32],
         },
         20,
-        key.certificate(),
+        &key.certificate(),
         key.device_keypair(),
     )
     .unwrap();

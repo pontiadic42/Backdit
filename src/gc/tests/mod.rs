@@ -171,7 +171,7 @@ async fn test_gc_hosted_placements_lifecycle() {
     let expired_receipt = StorageReceipt::sign(
         expired_binding,
         now.saturating_sub(10000),
-        identity.certificate(),
+        &identity.certificate(),
         identity.device_keypair(),
     )
     .unwrap();
@@ -192,7 +192,7 @@ async fn test_gc_hosted_placements_lifecycle() {
     let delete_receipt = StorageReceipt::sign(
         delete_binding,
         now,
-        identity.certificate(),
+        &identity.certificate(),
         identity.device_keypair(),
     )
     .unwrap();
@@ -214,7 +214,7 @@ async fn test_gc_hosted_placements_lifecycle() {
     let committed_receipt = StorageReceipt::sign(
         committed_binding,
         now,
-        identity.certificate(),
+        &identity.certificate(),
         identity.device_keypair(),
     )
     .unwrap();

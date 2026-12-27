@@ -412,6 +412,47 @@ async fn production_v2_reopen_and_host_device_rotation_preserve_original_receipt
     .unwrap();
 }
 
+#[tokio::test]
+async fn renewed_certificates_keep_running_nodes_connected_past_expiry() {
+    let now = crate::network::protocol::wire::current_time().unwrap();
+    let expiring = |entropy: u8| {
+        let mut disk = Disk::new(entropy);
+        disk.identity = Arc::new(
+            IdentityBundle::from_mnemonic(
+                &bip39::Mnemonic::from_entropy(&[entropy; 32]).unwrap(),
+                now + 5 - crate::device::DEFAULT_CERTIFICATE_LIFETIME,
+            )
+            .unwrap(),
+        );
+        disk
+    };
+    let host = expiring(66).launch(true).await;
+    let owner = expiring(32).launch(true).await;
+    let client = owner.client(&host).await;
+    let id = PlacementId::random();
+    let bytes = b"still readable after a year without a restart";
+    let hash = Sha256::digest(bytes).into();
+    let receipt = client.store(id, bytes, hash).await.unwrap();
+    for node in [&host, &owner] {
+        assert!(node.disk.identity.certificate_expires_soon(now));
+        node.disk.identity.renew_device_certificate(now).unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    client.audit(&receipt).await.unwrap();
+    assert_eq!(
+        client
+            .get_verified(&receipt, hash)
+            .await
+            .unwrap()
+            .as_slice(),
+        bytes
+    );
+    let second = PlacementId::random();
+    client.store(second, bytes, hash).await.unwrap();
+    owner.stop().await;
+    host.stop().await;
+}
+
 async fn manual_session(owner: &Node, host: &Node) -> [u8; 32] {
     owner
         .network

@@ -135,11 +135,11 @@ fn canonical_certificate_hash_is_deterministic_and_tamper_evident() {
     let h2 = cert.canonical_hash().unwrap();
     assert_eq!(h1, h2);
 
-    let mut tampered: DeviceCertificate = cert.clone();
+    let mut tampered: DeviceCertificate = (*cert).clone();
     tampered.signature[0] ^= 0x01;
     assert_ne!(tampered.canonical_hash().unwrap(), h1);
 
-    let mut truncated = cert.clone();
+    let mut truncated = (*cert).clone();
     truncated.signature.pop();
     assert!(truncated.canonical_hash().is_err());
 }

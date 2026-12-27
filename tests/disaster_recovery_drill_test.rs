@@ -105,7 +105,7 @@ fn create_and_commit_14_placements(
                 ),
             },
             now,
-            host_id.certificate(),
+            &host_id.certificate(),
             host_id.device_keypair(),
         )
         .unwrap();

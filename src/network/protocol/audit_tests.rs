@@ -261,7 +261,7 @@ async fn receipt_only_client_rejects_a_valid_host_proof_for_replacement_cipherte
             store_fingerprint: [43; 32],
         },
         f.now,
-        f.host.certificate(),
+        &f.host.certificate(),
         f.host.device_keypair(),
     )
     .unwrap();

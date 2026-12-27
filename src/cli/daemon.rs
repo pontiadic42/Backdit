@@ -441,10 +441,10 @@ pub fn run_daemon(
     }
 
     let identity_path = backdit::paths::try_identity_bundle_path()?;
-    let mut bundle = identity::IdentityBundle::load(&identity_path)?;
+    let bundle = identity::IdentityBundle::load(&identity_path)?;
     backdit::init::validate_storage_account(&config, &bundle)?;
     let now = backdit::common::time::unix_timestamp()?;
-    if now >= bundle.certificate().expires_at {
+    if bundle.certificate_expires_soon(now) {
         bundle.renew_device_certificate(now)?;
         bundle.save(&identity_path)?;
     }

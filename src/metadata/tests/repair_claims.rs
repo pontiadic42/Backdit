@@ -383,7 +383,7 @@ fn repair_plan_preparation_and_discovery_tracks_active_state() {
     let receipt = StorageReceipt::sign(
         binding,
         110,
-        new_host_bundle.certificate(),
+        &new_host_bundle.certificate(),
         new_host_bundle.device_keypair(),
     )
     .unwrap();
@@ -552,7 +552,7 @@ fn retarget_repair_replacement_preserves_created_at_and_commits_cleanly() {
     let receipt = StorageReceipt::sign(
         binding,
         130,
-        host_failover.certificate(),
+        &host_failover.certificate(),
         host_failover.device_keypair(),
     )
     .unwrap();

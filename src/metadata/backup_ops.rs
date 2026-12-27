@@ -900,7 +900,7 @@ mod overwrite_intent_tests {
             let receipt = crate::metadata::StorageReceipt::sign(
                 binding,
                 ts,
-                host.certificate(),
+                &host.certificate(),
                 host.device_keypair(),
             )
             .unwrap();

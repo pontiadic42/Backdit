@@ -170,7 +170,7 @@ async fn test_publish_recovery_capsule_bounded_to_24_replicas_with_200_peers() {
                                     let receipt = StorageReceipt::sign(
                                         binding,
                                         ts,
-                                        host.id.certificate(),
+                                        &host.id.certificate(),
                                         host.id.device_keypair(),
                                     )
                                     .map_err(|e| e.to_string())?;
@@ -925,7 +925,7 @@ async fn recovery_publish_filters_uneligible_peers_fails_over_past_24_and_report
                                 ),
                             },
                             ts,
-                            host.id.certificate(),
+                            &host.id.certificate(),
                             host.id.device_keypair(),
                         )
                         .unwrap();

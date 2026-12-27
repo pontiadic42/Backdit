@@ -100,7 +100,7 @@ fn signed_replies_bind_transport_target_nonce_operation_receipt_owner_and_recipi
                 .unwrap(),
         },
         f.now,
-        f.host.certificate(),
+        &f.host.certificate(),
         f.host.device_keypair(),
     )
     .unwrap();
@@ -219,7 +219,7 @@ fn historical_receipt_survives_host_device_replacement_and_checks_revocation_at_
                 .unwrap(),
         },
         f.now,
-        f.host.certificate(),
+        &f.host.certificate(),
         f.host.device_keypair(),
     )
     .unwrap();
@@ -338,7 +338,7 @@ fn historical_receipt_survives_host_device_replacement_and_checks_revocation_at_
             store_fingerprint: receipt.store_fingerprint,
         },
         f.now,
-        f.host.certificate(),
+        &f.host.certificate(),
         f.host.device_keypair(),
     )
     .unwrap();

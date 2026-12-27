@@ -618,7 +618,7 @@ mod eviction_retention_tests {
         let receipt = StorageReceipt::sign(
             binding,
             stored_at,
-            host.certificate(),
+            &host.certificate(),
             host.device_keypair(),
         )
         .unwrap();

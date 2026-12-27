@@ -343,7 +343,7 @@ impl HostService {
                         store_fingerprint: fingerprint,
                     },
                     current_time()?,
-                    self.identity.certificate(),
+                    &self.identity.certificate(),
                     self.identity.device_keypair(),
                 )
                 .map_err(metadata_error)?;

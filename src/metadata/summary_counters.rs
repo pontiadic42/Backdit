@@ -496,7 +496,7 @@ mod tests {
         StorageReceipt::sign(
             binding,
             stored_at,
-            host_bundle.certificate(),
+            &host_bundle.certificate(),
             host_bundle.device_keypair(),
         )
         .unwrap()

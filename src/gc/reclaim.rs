@@ -660,7 +660,7 @@ mod v013_reclaim_tests {
                 store_fingerprint: [4u8; 32],
             },
             stored_at,
-            host.certificate(),
+            &host.certificate(),
             host.device_keypair(),
         )
         .unwrap();

@@ -188,9 +188,13 @@ fn reconcile_verified_file_health_promotes_audited_direct_and_packed_files() {
                 pid, owner_acct, [3u8; 32], shard_size, [44u8; 32],
             ),
         };
-        let receipt =
-            StorageReceipt::sign(binding, now - 50, host.certificate(), host.device_keypair())
-                .unwrap();
+        let receipt = StorageReceipt::sign(
+            binding,
+            now - 50,
+            &host.certificate(),
+            host.device_keypair(),
+        )
+        .unwrap();
         let base = PlacementRecord {
             id: pid,
             owner_account_id: owner_acct,
@@ -429,9 +433,13 @@ fn reconcile_transitions_unreachable_probed_file_from_unknown_to_degraded_and_un
                 pid, owner_acct, [3u8; 32], shard_size, [31u8; 32],
             ),
         };
-        let receipt =
-            StorageReceipt::sign(binding, now - 85, host.certificate(), host.device_keypair())
-                .unwrap();
+        let receipt = StorageReceipt::sign(
+            binding,
+            now - 85,
+            &host.certificate(),
+            host.device_keypair(),
+        )
+        .unwrap();
         let p = PlacementRecord {
             id: pid,
             owner_account_id: owner_acct,
@@ -662,7 +670,7 @@ async fn delete_reaper_handles_not_found_and_60d_ttl_without_double_severance() 
                 ),
             },
             now - 100,
-            host.certificate(),
+            &host.certificate(),
             host.device_keypair(),
         )
         .unwrap();
@@ -1000,9 +1008,13 @@ fn reconcile_flips_repaired_file_to_healthy_immediately_after_replacement_audit(
                 pid, owner_acct, [3u8; 32], shard_size, [44u8; 32],
             ),
         };
-        let receipt =
-            StorageReceipt::sign(binding, now - 50, host.certificate(), host.device_keypair())
-                .unwrap();
+        let receipt = StorageReceipt::sign(
+            binding,
+            now - 50,
+            &host.certificate(),
+            host.device_keypair(),
+        )
+        .unwrap();
         let base = PlacementRecord {
             id: pid,
             owner_account_id: owner_acct,
@@ -1205,9 +1217,13 @@ async fn degraded_alpha_diversity_rebalance_ignores_bootnodes_and_never_clamps_1
                 pid, owner_acct, [3u8; 32], shard_size, [44u8; 32],
             ),
         };
-        let receipt =
-            StorageReceipt::sign(binding, now - 50, host.certificate(), host.device_keypair())
-                .unwrap();
+        let receipt = StorageReceipt::sign(
+            binding,
+            now - 50,
+            &host.certificate(),
+            host.device_keypair(),
+        )
+        .unwrap();
         let base = PlacementRecord {
             id: pid,
             owner_account_id: owner_acct,
@@ -1546,7 +1562,7 @@ async fn banned_peer_with_non_repairable_files_settles_offline_repairs_queued() 
     let receipt1 = StorageReceipt::sign(
         binding,
         now - 400_000,
-        host.certificate(),
+        &host.certificate(),
         host.device_keypair(),
     )
     .unwrap();

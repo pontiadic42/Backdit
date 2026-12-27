@@ -99,7 +99,7 @@ fn test_realistic_high_entropy_capsule_sizing_and_limits() {
                 ),
             },
             1000,
-            host_id.certificate(),
+            &host_id.certificate(),
             host_id.device_keypair(),
         )
         .unwrap();
@@ -249,7 +249,7 @@ fn test_real_schema14_redb_scaling_and_batch_commit_optimization() {
                     ),
                 },
                 20,
-                host_id.certificate(),
+                &host_id.certificate(),
                 host_id.device_keypair(),
             )
             .unwrap();

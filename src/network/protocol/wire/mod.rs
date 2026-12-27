@@ -59,7 +59,7 @@ impl PacketAuth {
     ) -> io::Result<Self> {
         let mut auth = Self {
             version: AUTH_VERSION,
-            certificate: identity.certificate().clone(),
+            certificate: DeviceCertificate::clone(&identity.certificate()),
             target,
             session,
             nonce,
