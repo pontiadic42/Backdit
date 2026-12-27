@@ -124,17 +124,8 @@ fn is_within_protected_roots(path: &std::path::Path, roots: &[std::path::PathBuf
 }
 
 fn truncate_pack_member_name(name: &str) -> String {
-    if name.len() <= 255 {
-        return name.to_string();
-    }
-    let mut out = String::new();
-    for ch in name.chars() {
-        if out.len() + ch.len_utf8() > 255 {
-            break;
-        }
-        out.push(ch);
-    }
-    out
+    use crate::controller::upload::{MAX_STORED_NAME_BYTES, truncate_filename};
+    truncate_filename(name, MAX_STORED_NAME_BYTES)
 }
 
 enum LocalUploadTarget {

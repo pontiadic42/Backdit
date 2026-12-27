@@ -19,7 +19,7 @@ mod retrieval;
 mod retrieval_dispatch;
 pub(crate) mod sources;
 mod storage;
-mod upload;
+pub(crate) mod upload;
 
 #[cfg(test)]
 mod tests;
