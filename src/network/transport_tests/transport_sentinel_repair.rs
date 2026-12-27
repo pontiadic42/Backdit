@@ -67,6 +67,66 @@ async fn production_audit_background_verifies_and_enforces_metered_mode() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_that_returns_after_being_offline_is_audited_again() {
+    use crate::controller::placements::OwnerTransfers;
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let host = Disk::new(161).launch(false).await;
+        let owner = Disk::new(162).launch(false).await;
+        let pool = owner_pool(&owner, &host).await;
+        let transfers = OwnerTransfers::new(
+            owner.disk.identity.clone(),
+            owner.db.clone(),
+            pool.clone(),
+            owner.workers.clone(),
+        );
+        let bytes: Arc<[u8]> = Arc::from(b"RETURNING_HOST_".repeat(64));
+        let journal = transfers
+            .prepare_store(owner_intent(&host, &bytes))
+            .await
+            .unwrap();
+        transfers.apply_store(journal, bytes).await.unwrap();
+
+        // The host passed its last audit 30 hours ago, was then unreachable, and is back now.
+        let now = crate::common::time::unix_timestamp().unwrap();
+        let peer = host.peer().to_bytes();
+        let mut stats = crate::metadata::PeerStats {
+            last_seen: now,
+            last_successful_audit: now - 30 * 3600,
+            last_audit_timestamp: now - 5 * 3600,
+            offline_repairs_queued: true,
+            ..Default::default()
+        };
+        stats.record_availability_sample(false);
+        assert!(stats.is_offline(now));
+        owner.db.put_peer(&peer, &stats).unwrap();
+
+        crate::sentinel::Sentinel::new(
+            owner.db.clone(),
+            owner.network.handle.clone(),
+            owner.disk.config.clone(),
+        )
+        .with_identity_bundle(owner.disk.identity.clone())
+        .with_placement_pool(pool)
+        .run_risk_based_audits(now)
+        .await;
+
+        let stats = owner.db.get_peer(&peer).unwrap().unwrap();
+        assert!(
+            !stats.is_offline(now),
+            "a passed audit clears the offline mark"
+        );
+        assert!(!stats.offline_repairs_queued);
+
+        drop(transfers);
+        owner.stop().await;
+        host.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sentinel_risk_audits_populate_stats_hosts_health_and_audit_coverage() {
     tokio::time::timeout(Duration::from_secs(180), async {
         let mut hosts = Vec::new();
@@ -148,6 +208,28 @@ async fn sentinel_risk_audits_populate_stats_hosts_health_and_audit_coverage() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_without_any_connection_does_not_judge_others_as_offline() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let host = Disk::new(163).launch(false).await;
+        let owner = Disk::new(164).launch(false).await;
+        let sentinel = crate::sentinel::Sentinel::new(
+            owner.db.clone(),
+            owner.network.handle.clone(),
+            owner.disk.config.clone(),
+        );
+        assert!(!sentinel.own_node_is_connected().await);
+        owner_pool(&owner, &host).await;
+        assert!(sentinel.own_node_is_connected().await);
+
+        drop(sentinel);
+        owner.stop().await;
+        host.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sentinel_risk_audits_penalize_and_enqueue_repair_on_missing_or_corrupt_shard() {
     tokio::time::timeout(Duration::from_secs(180), async {
         let mut hosts = Vec::new();
@@ -167,6 +249,44 @@ async fn sentinel_risk_audits_penalize_and_enqueue_repair_on_missing_or_corrupt_
         let bytes = b"SENTINEL_V2_FAIL_REGRESSION_".repeat(128);
         tokio::fs::write(&input, &bytes).await.unwrap();
         let file = controller.upload_file(input).await.unwrap();
+
+        // A restore leaves its pieces on disk. A week later the cleanup removes them.
+        let output = owner.disk.temp.path().join("restored.bin");
+        controller
+            .download_file(file, output.clone())
+            .await
+            .unwrap();
+        assert!(controller.get_owned_cache_usage().await.unwrap() > 0);
+        assert_eq!(controller.clean_restored_shards().await.unwrap(), (0, 0));
+        let make_cache_old = || {
+            for hash in std::fs::read_dir(controller.shard_store.root())
+                .unwrap()
+                .filter_map(|bucket| std::fs::read_dir(bucket.unwrap().path()).ok())
+                .flatten()
+            {
+                std::fs::File::options()
+                    .write(true)
+                    .open(hash.unwrap().path())
+                    .unwrap()
+                    .set_modified(
+                        std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60),
+                    )
+                    .unwrap();
+            }
+        };
+        make_cache_old();
+        let (removed, _) = controller.clean_restored_shards().await.unwrap();
+        assert!(removed >= 8, "removed {removed}");
+        assert_eq!(controller.get_owned_cache_usage().await.unwrap(), 0);
+        // The file is still restorable, and its pieces are on disk again for the check below.
+        tokio::fs::remove_file(&output).await.unwrap();
+        controller
+            .download_file(file, output.clone())
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(&output).await.unwrap(), bytes);
+        make_cache_old();
+
         let backup = owner.db.get_backup_intent(file).unwrap().unwrap();
         let rows = owner
             .db
@@ -228,6 +348,9 @@ async fn sentinel_risk_audits_penalize_and_enqueue_repair_on_missing_or_corrupt_
             owner.db.repair_job(key).unwrap().is_some(),
             "sentinel failure must enqueue stripe repair"
         );
+        // With a repair waiting, old restored pieces are kept.
+        assert_eq!(controller.clean_restored_shards().await.unwrap(), (0, 0));
+        assert!(controller.get_owned_cache_usage().await.unwrap() > 0);
 
         // File health reflects degraded/at_risk status (13/14 verified).
         let (app, token) = file_api(&owner, controller.clone());
@@ -241,6 +364,151 @@ async fn sentinel_risk_audits_penalize_and_enqueue_repair_on_missing_or_corrupt_
         for host in hosts {
             host.stop().await;
         }
+    })
+    .await
+    .unwrap();
+}
+
+async fn lose_piece(hosts: &[Node], row: &crate::metadata::PlacementRecord) {
+    let account = row.host.as_ref().unwrap().account_id;
+    let host = hosts
+        .iter()
+        .find(|h| h.endpoint().account == account)
+        .unwrap();
+    assert!(
+        host.objects
+            .delete_for_owner(row.id, row.owner_account_id)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_repair_reports_when_missing_pieces_were_not_replaced() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        // Only 14 hosts: a lost piece has no independent host to move to.
+        let mut hosts = Vec::new();
+        for entropy in 140..154 {
+            hosts.push(Disk::new(entropy).launch(false).await);
+        }
+        let owner = Disk::new(154).launch(false).await;
+        for host in &hosts {
+            owner_pool(&owner, host)
+                .await
+                .discover(host.peer())
+                .await
+                .unwrap();
+        }
+        let controller = file_controller(&owner).await;
+        let input = owner.disk.temp.path().join("repair-report.bin");
+        tokio::fs::write(&input, b"REPAIR_REPORT_".repeat(256))
+            .await
+            .unwrap();
+        let file = controller.upload_file(input).await.unwrap();
+        let (app, token) = file_api(&owner, controller.clone());
+        let path = format!("/api/v1/files/{file}/repair");
+
+        let healthy = file_api_post(&app, &token, &path).await;
+        assert_eq!(healthy["status"], "healthy", "{healthy}");
+        assert_eq!(healthy["chunks_unrepaired"], 0);
+
+        let backup = owner.db.get_backup_intent(file).unwrap().unwrap();
+        let rows = owner
+            .db
+            .placements_for_chunk(file, backup.file_version_id, 0)
+            .unwrap();
+        lose_piece(&hosts, &rows[0].1).await;
+        let no_host = file_api_post(&app, &token, &path).await;
+        assert_eq!(no_host["status"], "incomplete", "{no_host}");
+        assert_eq!(no_host["shards_regenerated"], 0);
+        assert_eq!(no_host["chunks_unrepaired"], 1);
+
+        // One spare host for two missing pieces: progress, but not a finished repair.
+        hosts.push(Disk::new(155).launch(false).await);
+        owner_pool(&owner, &hosts[14])
+            .await
+            .discover(hosts[14].peer())
+            .await
+            .unwrap();
+        lose_piece(&hosts, &rows[1].1).await;
+        let partial = file_api_post(&app, &token, &path).await;
+        assert_eq!(partial["status"], "incomplete", "{partial}");
+        assert_eq!(partial["shards_regenerated"], 1);
+        assert_eq!(partial["chunks_unrepaired"], 1);
+
+        // The host whose piece was replaced is free again and takes the last one.
+        let finished = file_api_post(&app, &token, &path).await;
+        assert_eq!(finished["status"], "repaired", "{finished}");
+        assert_eq!(finished["shards_regenerated"], 1);
+        assert_eq!(finished["chunks_unrepaired"], 0);
+
+        // Repair switched off does nothing, so it must not report success either.
+        owner
+            .disk
+            .config
+            .update(|cfg| {
+                cfg.repair.enabled = false;
+                Ok(())
+            })
+            .unwrap();
+        let disabled = file_api_post(&app, &token, &path).await;
+        assert_eq!(disabled["status"], "incomplete", "{disabled}");
+        assert_eq!(disabled["chunks_unrepaired"], 1);
+
+        drop(app);
+        drop(controller);
+        owner.stop().await;
+        for host in hosts {
+            host.stop().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audit_sweep_continues_with_unchecked_pieces_after_a_restart() {
+    use crate::controller::placements::OwnerTransfers;
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let host = Disk::new(165).launch(false).await;
+        let owner = Disk::new(166).launch(false).await;
+        let pool = owner_pool(&owner, &host).await;
+        let transfers = OwnerTransfers::new(
+            owner.disk.identity.clone(),
+            owner.db.clone(),
+            pool.clone(),
+            owner.workers.clone(),
+        );
+        const PIECES: usize = 16;
+        for n in 0..PIECES {
+            let bytes: Arc<[u8]> = Arc::from(format!("PIECE_{n}_").repeat(64).into_bytes());
+            let journal = transfers
+                .prepare_store(owner_intent(&host, &bytes))
+                .await
+                .unwrap();
+            transfers.apply_store(journal, bytes).await.unwrap();
+        }
+
+        // Every round is a restarted node. A new host gets 5 checks per round: the 4 pieces
+        // that waited longest plus 1 at random.
+        let start = crate::common::time::unix_timestamp().unwrap();
+        for round in 0..4u64 {
+            crate::sentinel::Sentinel::new(
+                owner.db.clone(),
+                owner.network.handle.clone(),
+                owner.disk.config.clone(),
+            )
+            .with_identity_bundle(owner.disk.identity.clone())
+            .with_placement_pool(pool.clone())
+            .run_risk_based_audits(start + round * 5 * 3600)
+            .await;
+        }
+        assert_eq!(owner.db.placement_audit_times().unwrap().len(), PIECES);
+
+        drop(transfers);
+        owner.stop().await;
+        host.stop().await;
     })
     .await
     .unwrap();
@@ -618,6 +886,95 @@ async fn audit_file_and_healthy_repair_clear_stale_pressure_and_worker_keeps_man
     .unwrap();
 }
 
+// Windows reports this damage as a missing file instead of an I/O error.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn piece_the_host_cannot_read_is_replaced_without_a_penalty() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        // 14 hosts for the upload + 1 spare for the replacement.
+        let mut hosts = Vec::new();
+        for entropy in 100..115 {
+            hosts.push(Disk::new(entropy).launch(false).await);
+        }
+        let owner = Disk::new(115).launch(false).await;
+        for host in &hosts {
+            owner_pool(&owner, host)
+                .await
+                .discover(host.peer())
+                .await
+                .unwrap();
+        }
+        let controller = file_controller(&owner).await;
+        let input = owner.disk.temp.path().join("unreadable.bin");
+        tokio::fs::write(&input, b"UNREADABLE_PIECE_".repeat(256))
+            .await
+            .unwrap();
+        let file = controller.upload_file(input).await.unwrap();
+        let backup = owner.db.get_backup_intent(file).unwrap().unwrap();
+        let rows = owner
+            .db
+            .placements_for_chunk(file, backup.file_version_id, 0)
+            .unwrap();
+        let victim_row = &rows[0].1;
+        let victim = hosts
+            .iter()
+            .find(|h| {
+                h.disk.identity.account().account_id()
+                    == victim_row.host.as_ref().unwrap().account_id
+            })
+            .unwrap();
+
+        // With a file where the piece's folder should be, reading fails with an I/O error, like
+        // on a bad sector: the host answers every request for it with `RemoteError::Internal`.
+        let path = find_hosted_file_path(&victim.disk.temp.path().join("hosted"), victim_row.id);
+        let folder = path.parent().unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
+        std::fs::write(folder, b"").unwrap();
+
+        crate::sentinel::Sentinel::new(
+            owner.db.clone(),
+            owner.network.handle.clone(),
+            owner.disk.config.clone(),
+        )
+        .with_identity_bundle(owner.disk.identity.clone())
+        .with_placement_pool(controller.placement_clients())
+        .with_durability_monitor(controller.durability_monitor())
+        .run_risk_based_audits(crate::common::time::unix_timestamp().unwrap())
+        .await;
+
+        let stats = owner
+            .db
+            .get_peer(&victim.peer().to_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stats.score, 0,
+            "an unreadable piece is not proof of cheating"
+        );
+        let key = crate::metadata::repair_policy::RepairKey {
+            file,
+            version: backup.file_version_id,
+            stripe: 0,
+        };
+        assert!(
+            owner.db.repair_job(key).unwrap().is_some(),
+            "the unreadable piece must be queued for replacement"
+        );
+        assert_eq!(
+            controller.repair_stripe(key).await.unwrap(),
+            crate::controller::repair::RepairOutcome::Repaired(1)
+        );
+
+        drop(controller);
+        owner.stop().await;
+        for host in hosts {
+            host.stop().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 fn find_hosted_file_path(root: &std::path::Path, placement_id: PlacementId) -> std::path::PathBuf {
     let target = format!("{placement_id}.hosted");
     let mut stack = vec![root.to_path_buf()];
@@ -634,6 +991,79 @@ fn find_hosted_file_path(root: &std::path::Path, placement_id: PlacementId) -> s
         }
     }
     panic!("hosted file {target} not found under {}", root.display());
+}
+
+// Only Unix reports a file in place of a folder as an internal error of the host.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn small_swarm_repair_never_picks_the_host_that_failed() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let mut hosts = Vec::new();
+        for entropy in 180..183 {
+            hosts.push(Disk::new(entropy).launch(false).await);
+        }
+        let mut owner = private_owner_disk(184, &hosts[0]);
+        let mut config = owner.config.active();
+        config.network.friends = hosts.iter().map(|h| h.peer().to_string()).collect();
+        owner.config =
+            Arc::new(RuntimeConfig::new(config, &owner.temp.path().join("config.toml")).unwrap());
+        let owner = owner.launch(false).await;
+        for host in &hosts {
+            owner_pool(&owner, host)
+                .await
+                .discover(host.peer())
+                .await
+                .unwrap();
+        }
+        let controller = file_controller(&owner).await;
+        let input = owner.disk.temp.path().join("small-swarm.bin");
+        let bytes = b"SMALL_SWARM_REPAIR_".repeat(256);
+        tokio::fs::write(&input, &bytes).await.unwrap();
+        let file = controller.upload_file(input).await.unwrap();
+        let version = owner
+            .db
+            .get_backup_intent(file)
+            .unwrap()
+            .unwrap()
+            .file_version_id;
+        let held_by = |node: &Node| -> Vec<_> {
+            owner
+                .db
+                .placements_for_chunk(file, version, 0)
+                .unwrap()
+                .into_iter()
+                .map(|(_, row)| row)
+                .filter(|row| row.state == crate::metadata::PlacementState::Committed)
+                .filter(|row| row.host.as_ref().unwrap().account_id == node.endpoint().account)
+                .collect()
+        };
+
+        // The host stays online, but it can no longer read what it stored.
+        let broken = &hosts[0];
+        let lost = held_by(broken);
+        assert!(lost.len() >= 4, "14 pieces on 3 hosts");
+        let hosted = broken.disk.temp.path().join("hosted");
+        let folders: std::collections::HashSet<_> = lost
+            .iter()
+            .map(|row| find_hosted_file_path(&hosted, row.id))
+            .map(|path| path.parent().unwrap().to_path_buf())
+            .collect();
+        for folder in folders {
+            std::fs::remove_dir_all(&folder).unwrap();
+            std::fs::write(&folder, b"unreadable").unwrap();
+        }
+
+        controller.repair_file(file).await.unwrap();
+        assert!(held_by(broken).len() < lost.len());
+
+        drop(controller);
+        owner.stop().await;
+        for host in hosts {
+            host.stop().await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -945,6 +1375,76 @@ async fn private_backup_spreads_evenly_when_a_second_host_joins() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_that_vanishes_before_its_first_audit_goes_offline_and_is_repaired_around() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let mut hosts = Vec::new();
+        for entropy in 146..160 {
+            hosts.push(Disk::new(entropy).launch(false).await);
+        }
+        let owner = Disk::new(160).launch(false).await;
+        for host in &hosts {
+            owner_pool(&owner, host)
+                .await
+                .discover(host.peer())
+                .await
+                .unwrap();
+        }
+        let controller = file_controller(&owner).await;
+        let input = owner.disk.temp.path().join("vanished.bin");
+        tokio::fs::write(&input, b"VANISHED_HOST_".repeat(256))
+            .await
+            .unwrap();
+        let file = controller.upload_file(input).await.unwrap();
+        let backup = owner.db.get_backup_intent(file).unwrap().unwrap();
+        let key = crate::metadata::repair_policy::RepairKey {
+            file,
+            version: backup.file_version_id,
+            stripe: 0,
+        };
+
+        // One host disappears for good before the owner's first audit cycle.
+        let gone = hosts.remove(0);
+        let gone_peer = gone.peer().to_bytes();
+        gone.stop().await;
+
+        let sentinel = crate::sentinel::Sentinel::new(
+            owner.db.clone(),
+            owner.network.handle.clone(),
+            owner.disk.config.clone(),
+        )
+        .with_identity_bundle(owner.disk.identity.clone())
+        .with_placement_pool(controller.placement_clients())
+        .with_durability_monitor(controller.durability_monitor());
+        let now = crate::common::time::unix_timestamp().unwrap();
+        sentinel.run_risk_based_audits(now).await;
+        let mut queued = std::collections::HashSet::new();
+        sentinel.check_offline_bans(now, &mut queued).await;
+        assert!(
+            owner.db.repair_job(key).unwrap().is_none(),
+            "a short outage must not trigger repairs"
+        );
+
+        let later = now + 13 * 3600;
+        sentinel.check_offline_bans(later, &mut queued).await;
+        let stats = owner.db.get_peer(&gone_peer).unwrap().unwrap();
+        assert_eq!(stats.last_successful_audit, 0);
+        assert!(stats.is_offline(later));
+        assert!(
+            owner.db.repair_job(key).unwrap().is_some(),
+            "the vanished host's piece must be queued for replacement"
+        );
+
+        drop(controller);
+        owner.stop().await;
+        for host in hosts {
+            host.stop().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sentinel_detects_reframed_inner_payload_bitrot_and_heals() {
     tokio::time::timeout(Duration::from_secs(180), async {
         // Launch 15 hosts with host_store_encryption = false so we can rewrite a valid outer
@@ -1055,6 +1555,91 @@ async fn sentinel_detects_reframed_inner_payload_bitrot_and_heals() {
             crate::controller::repair::RepairOutcome::Repaired(1)
         );
         assert!(owner.db.repair_job(key).unwrap().is_none());
+
+        drop(controller);
+        owner.stop().await;
+        for host in hosts {
+            host.stop().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repair_uses_intact_local_source_when_fewer_than_eight_pieces_survive() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        // 14 initial hosts plus 7 fresh replacement hosts.
+        let mut hosts = Vec::new();
+        for entropy in 100..121 {
+            hosts.push(Disk::new(entropy).launch(false).await);
+        }
+        let owner = Disk::new(121).launch(false).await;
+        for host in &hosts {
+            owner_pool(&owner, host)
+                .await
+                .discover(host.peer())
+                .await
+                .unwrap();
+        }
+        let controller = file_controller(&owner).await;
+        let input = owner.disk.temp.path().join("critical-repair.bin");
+        let original = b"BELOW_THRESHOLD_LOCAL_SOURCE_".repeat(256);
+        tokio::fs::write(&input, &original).await.unwrap();
+        let file = controller.upload_file(input.clone()).await.unwrap();
+        let backup = owner.db.get_backup_intent(file).unwrap().unwrap();
+        let key = crate::metadata::repair_policy::RepairKey {
+            file,
+            version: backup.file_version_id,
+            stripe: 0,
+        };
+
+        // Lose 7 of 14 pieces: one fewer than reconstruction from peers needs.
+        let rows = owner
+            .db
+            .placements_for_chunk(file, backup.file_version_id, 0)
+            .unwrap();
+        for (_, row) in rows.iter().take(7) {
+            let account = row.host.as_ref().unwrap().account_id;
+            let host = hosts
+                .iter()
+                .find(|h| h.endpoint().account == account)
+                .unwrap();
+            assert!(
+                host.objects
+                    .delete_for_owner(row.id, row.owner_account_id)
+                    .await
+                    .unwrap()
+            );
+        }
+
+        // A changed original must not be used, and must not weaken the refusal.
+        let mut modified = original.clone();
+        modified[42] ^= 0xFF;
+        tokio::fs::write(&input, &modified).await.unwrap();
+        assert!(matches!(
+            controller.repair_stripe(key).await,
+            Err(crate::controller::ControllerError::DownloadFailed {
+                fetched: 7,
+                needed: 8,
+                ..
+            })
+        ));
+
+        tokio::fs::write(&input, &original).await.unwrap();
+        assert_eq!(
+            controller.repair_stripe(key).await.unwrap(),
+            crate::controller::repair::RepairOutcome::Repaired(7)
+        );
+
+        // The healed copy alone restores the file.
+        tokio::fs::remove_file(&input).await.unwrap();
+        let restored = owner.disk.temp.path().join("critical-restored.bin");
+        controller
+            .download_file(file, restored.clone())
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(&restored).await.unwrap(), original);
 
         drop(controller);
         owner.stop().await;
