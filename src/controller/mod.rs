@@ -88,6 +88,36 @@ struct RecoveryDebounce {
     started: std::sync::atomic::AtomicBool,
 }
 
+impl RecoveryDebounce {
+    const QUIET: std::time::Duration = std::time::Duration::from_secs(8);
+    /// Files keep finishing during a long backup. Publish regularly even then, because finished
+    /// files that are not in the published index cannot be recovered with the 24 words.
+    const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Waits after a change until no other change follows, but no longer than
+    /// `longest_wait`.
+    /// Returns `false` when shutting down.
+    async fn settle(
+        &self,
+        quiet: std::time::Duration,
+        longest_wait: std::time::Duration,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> bool {
+        let latest = tokio::time::Instant::now() + longest_wait;
+        let mut deadline = tokio::time::Instant::now() + quiet;
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return false,
+                _ = tokio::time::sleep_until(deadline) => return true,
+                _ = self.notify.notified() => {
+                    deadline = (tokio::time::Instant::now() + quiet).min(latest);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Controller {
     /// Handle to the P2P network for shard distribution.
@@ -234,7 +264,7 @@ impl Controller {
     }
 
     /// Persist the dirty capsule flag and coalesce rapid metadata mutations behind an
-    /// 8-second debounce window before publishing across bounded replicas.
+    /// 8-second debounce window (at most 60 seconds) before publishing across bounded replicas.
     pub fn mark_capsule_dirty(&self) {
         let _ = self.db.set_capsule_dirty(true);
         self.recovery_debounce
@@ -251,21 +281,21 @@ impl Controller {
             let controller = self.clone();
             let cancel = self.workers.cancellation_token();
             self.workers.spawn(async move {
-                const DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(8);
                 loop {
                     tokio::select! {
                         _ = cancel.cancelled() => break,
                         _ = controller.recovery_debounce.notify.notified() => {}
                     }
-                    let mut deadline = tokio::time::Instant::now() + DEBOUNCE;
-                    loop {
-                        tokio::select! {
-                            _ = cancel.cancelled() => return,
-                            _ = controller.recovery_debounce.notify.notified() => {
-                                deadline = tokio::time::Instant::now() + DEBOUNCE;
-                            }
-                            _ = tokio::time::sleep_until(deadline) => break,
-                        }
+                    if !controller
+                        .recovery_debounce
+                        .settle(
+                            RecoveryDebounce::QUIET,
+                            RecoveryDebounce::LONGEST_WAIT,
+                            &cancel,
+                        )
+                        .await
+                    {
+                        break;
                     }
                     if controller.db.is_capsule_dirty().unwrap_or(false) {
                         tokio::select! {
