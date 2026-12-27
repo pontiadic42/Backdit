@@ -56,7 +56,51 @@ pub(crate) fn claim_root(root: &std::path::Path, kind: &[u8]) -> std::io::Result
     Ok(())
 }
 
+/// Give a finished temp file its final name without ever replacing an existing file.
+/// Caller holds the exclusive store lock and removes `tmp` afterwards.
+pub(crate) fn publish_new(tmp: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+    publish_new_with(tmp, path, |from, to| std::fs::hard_link(from, to))
+}
+
+fn publish_new_with(
+    tmp: &std::path::Path,
+    path: &std::path::Path,
+    link: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let Err(link_error) = link(tmp, path) else {
+        return Ok(());
+    };
+    // exFAT and FAT have no hard links, and each system reports that with a different error.
+    // Rename would replace an existing file, so check first; the store lock keeps other writers
+    // out in between.
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::rename(tmp, path),
+        _ => Err(link_error),
+    }
+}
+
 pub mod memory;
 pub use memory::{BufferLease, StripeBufferPool};
 mod outer;
 pub use hosted::sealing;
+
+#[cfg(test)]
+mod tests {
+    use super::publish_new_with;
+    use std::{fs, io};
+
+    #[test]
+    fn publishing_without_hard_links_keeps_the_new_file_and_never_replaces_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tmp, path) = (dir.path().join("piece.tmp"), dir.path().join("piece"));
+        let no_links = |_: &std::path::Path, _: &std::path::Path| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        };
+        fs::write(&tmp, b"first").unwrap();
+        publish_new_with(&tmp, &path, no_links).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        fs::write(&tmp, b"second").unwrap();
+        assert!(publish_new_with(&tmp, &path, no_links).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+    }
+}
