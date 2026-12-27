@@ -297,7 +297,19 @@ impl PlacementClient {
         let ResponseOperation::Found { receipt } = reply.control.body else {
             return Err(NetworkError::PlacementAuthenticationFailed);
         };
-        if receipt != *expected {
+        // A host that lost its database signs a new receipt for the piece it still has. Only the
+        // time, certificate and store request may differ, and the bytes must still match ours.
+        if receipt != *expected
+            && (receipt.placement_id != expected.placement_id
+                || receipt.owner_account_id != expected.owner_account_id
+                || receipt.storage_recipient_public_key != expected.storage_recipient_public_key
+                || receipt.host_account_id != expected.host_account_id
+                || receipt.source_size != expected.source_size
+                || receipt.sealed_size != expected.sealed_size
+                || receipt.sealed_root != expected.sealed_root
+                || receipt.sealed_audit_root != expected.sealed_audit_root
+                || Sha256::digest(&reply.payload)[..] != expected.sealed_root[..])
+        {
             return Err(NetworkError::CorruptedPlacement);
         }
         Ok(reply.payload)
