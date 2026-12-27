@@ -16,6 +16,9 @@ const MAX_VERIFIED_FILES: usize = 16_384;
 const MAX_OBSERVATIONS: usize = 2;
 pub(super) const FRESH_FOR: Duration =
     Duration::from_secs(crate::sentinel::HEALTH_CHECK_INTERVAL_SECS);
+/// With 14 pieces on one or two hosts, one of them holds at least 7, leaving fewer than the 8
+/// a restore needs.
+const MIN_HOSTS_TO_SURVIVE_ONE_LOSS: usize = 3;
 pub(super) const RETRY_AFTER: Duration = Duration::from_secs(5);
 pub(super) const OBSERVATION_DEADLINE: Duration = Duration::from_secs(180);
 
@@ -100,6 +103,13 @@ impl DurabilityFacts {
             "Empty file: no remote data shards are required".into()
         } else if durable {
             "All stripes were verified on 14 independent host accounts; account diversity does not prove physical topology diversity".into()
+        } else if minimum >= crate::config::TOTAL_SHARDS && domains < MIN_HOSTS_TO_SURVIVE_ONE_LOSS
+        {
+            format!(
+                "All {minimum}/14 pieces verified, but on only {domains} host{}. Losing one host would lose this backup. Connect at least {} more so its pieces can be spread.",
+                if domains == 1 { "" } else { "s" },
+                MIN_HOSTS_TO_SURVIVE_ONE_LOSS - domains,
+            )
         } else if minimum >= crate::config::TOTAL_SHARDS && policy == BackupPolicy::DegradedPrivate
         {
             format!(

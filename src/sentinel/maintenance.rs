@@ -520,17 +520,19 @@ impl Sentinel {
         );
     }
 
-    /// Low-priority background diversity rebalance pass (Open mode only).
+    /// Low-priority background diversity rebalance pass for small swarms.
     ///
-    /// Finds `DegradedAlpha` files that have all 14/14 shards intact but fewer than 14 distinct
-    /// hosts, and queues at most a small bounded batch of stripes per cycle whenever newly
-    /// connected peers could increase host diversity.
-    pub(super) async fn run_open_mesh_diversity_rebalance(&self, now: u64) {
+    /// Finds `DegradedAlpha` (Open mode) and `DegradedPrivate` (FriendsOnly mode) files and packs
+    /// that have all 14/14 shards intact but fewer than 14 distinct hosts, and queues at most a
+    /// small bounded batch of stripes per cycle whenever a connected host could take over pieces
+    /// from a fuller one.
+    pub(crate) async fn run_small_swarm_rebalance(&self, now: u64) {
         const MAX_REBALANCE_STRIPES_PER_CYCLE: usize = 2;
 
-        if self.config.active().network.mode != crate::config::NetworkMode::Open {
-            return;
-        }
+        // Hosts that already hold pieces may be out of space, so ask them again only daily.
+        const RETRY_HOLDERS_AFTER_SECS: u64 = 24 * 60 * 60;
+
+        let mode = self.config.active().network.mode;
         let connected_peers = self.network.get_connected_peers().await.unwrap_or_default();
         if connected_peers.len() < 2 {
             return;
@@ -548,6 +550,7 @@ impl Sentinel {
                 !zero_storage.contains(peer)
                     && !relayed_only.contains(peer)
                     && !bootstrap_only.contains(peer)
+                    && self.peer_allowed_bytes(&peer.to_bytes())
             })
             .collect();
         if eligible_storage_peers.len() < 2 {
@@ -560,19 +563,27 @@ impl Sentinel {
 
         let policy = self.config.active().repair.policy;
         let mut queued = 0usize;
+        let mut seen = HashSet::new();
+        let mut last_among_holders = self
+            .last_rebalance_among_holders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        last_among_holders.retain(|_, at| now.saturating_sub(*at) < RETRY_HOLDERS_AFTER_SECS);
         for file in files {
             if queued >= MAX_REBALANCE_STRIPES_PER_CYCLE {
                 break;
             }
-            if file.storage == crate::metadata::FileStorage::PackData
-                || self.db.is_backup_deleting(file.id).unwrap_or(false)
-            {
+            // Small files share a pack, and only the pack has pieces and a backup intent.
+            let Ok(file) = self.db.get_storage_manifest(file.id) else {
+                continue;
+            };
+            if !seen.insert(file.id) || self.db.is_backup_deleting(file.id).unwrap_or(false) {
                 continue;
             }
             let Ok(Some(backup)) = self.db.get_backup_intent(file.id) else {
                 continue;
             };
-            if backup.policy != crate::metadata::BackupPolicy::DegradedAlpha {
+            if !backup.policy.rebalances_in(mode) {
                 continue;
             }
             let Ok(stripe_count) = file.profile.stripe_count(file.size) else {
@@ -607,22 +618,21 @@ impl Sentinel {
                 if distinct_accounts.len() >= crate::config::TOTAL_SHARDS {
                     continue;
                 }
-                let committed_peers: HashSet<PeerId> = committed
-                    .iter()
-                    .filter_map(|p| {
-                        p.host
-                            .as_ref()
-                            .and_then(|h| PeerId::from_bytes(&h.device_peer_id).ok())
-                    })
-                    .collect();
+                let mut pieces_by_peer = std::collections::HashMap::<PeerId, usize>::new();
+                for host in committed.iter().filter_map(|p| p.host.as_ref()) {
+                    if let Ok(peer) = PeerId::from_bytes(&host.device_peer_id) {
+                        *pieces_by_peer.entry(peer).or_default() += 1;
+                    }
+                }
+                let fullest = pieces_by_peer.values().copied().max().unwrap_or(0);
                 let has_new_storage_peer = eligible_storage_peers
                     .iter()
-                    .any(|peer| !committed_peers.contains(peer));
+                    .any(|peer| !pieces_by_peer.contains_key(peer));
+                let has_emptier_holder = pieces_by_peer.iter().any(|(peer, pieces)| {
+                    pieces + 2 <= fullest && eligible_storage_peers.contains(peer)
+                });
                 all_stripes_diverse = false;
-                if queued >= MAX_REBALANCE_STRIPES_PER_CYCLE
-                    || connected_count <= distinct_accounts.len()
-                    || !has_new_storage_peer
-                {
+                if queued >= MAX_REBALANCE_STRIPES_PER_CYCLE {
                     continue;
                 }
                 let key = crate::metadata::repair_policy::RepairKey {
@@ -630,7 +640,18 @@ impl Sentinel {
                     version: backup.file_version_id,
                     stripe,
                 };
+                let new_host_joined =
+                    has_new_storage_peer && connected_count > distinct_accounts.len();
+                let holders_uneven = has_emptier_holder
+                    && connected_count >= distinct_accounts.len()
+                    && last_among_holders
+                        .get(&key)
+                        .is_none_or(|at| now.saturating_sub(*at) >= RETRY_HOLDERS_AFTER_SECS);
+                if !new_host_joined && !holders_uneven {
+                    continue;
+                }
                 if self.db.request_manual_repair(key, now, &policy).is_ok() {
+                    last_among_holders.insert(key, now);
                     queued += 1;
                 }
             }
@@ -658,7 +679,7 @@ impl Sentinel {
             debug!(
                 queued_stripes = queued,
                 connected_peers = connected_count,
-                "Queued low-priority Open-mode alpha diversity rebalance stripes"
+                "Queued low-priority small-swarm diversity rebalance stripes"
             );
         }
     }

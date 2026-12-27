@@ -200,6 +200,10 @@ pub struct Sentinel {
     /// rotate behind untried or newer delete journals (pruned each cycle; no schema change).
     last_delete_reap_attempts: Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, u64>>>,
     delete_reap_attempt_seq: std::sync::atomic::AtomicU64,
+    /// When each stripe was last queued to even out pieces among hosts it already uses.
+    last_rebalance_among_holders: Arc<
+        std::sync::Mutex<std::collections::HashMap<crate::metadata::repair_policy::RepairKey, u64>>,
+    >,
 }
 
 impl Sentinel {
@@ -257,6 +261,7 @@ impl Sentinel {
                 std::collections::HashMap::new(),
             )),
             delete_reap_attempt_seq: std::sync::atomic::AtomicU64::new(0),
+            last_rebalance_among_holders: Arc::default(),
         }
     }
 
@@ -415,7 +420,7 @@ impl Sentinel {
             // Run risk-based audits (Internship Program Phase 1)
             if routine_audits_allowed {
                 self.run_risk_based_audits(now).await;
-                self.run_open_mesh_diversity_rebalance(now).await;
+                self.run_small_swarm_rebalance(now).await;
             }
 
             // Check all peers for time-based offline bans
