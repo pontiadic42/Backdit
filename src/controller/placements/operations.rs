@@ -29,12 +29,7 @@ impl OwnerTransfers {
     > {
         self.check_running()?;
         let slot = if wait_for_slot {
-            let cancel = self.workers.cancellation_token();
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(crate::network::NetworkError::ChannelClosed.into()),
-                slot = self.operations.clone().acquire_owned() => slot.map_err(|_| crate::network::NetworkError::ResourceUnavailable)?,
-            }
+            self.admit_waiting().await?
         } else {
             self.admit()?
         };
@@ -439,6 +434,20 @@ impl OwnerTransfers {
             return Err(crate::network::NetworkError::ChannelClosed.into());
         }
         Ok(())
+    }
+    /// Waits for an operation slot. For work that is already limited elsewhere, such as the pieces of
+    /// an upload: more of it than there are slots is normal and not a reason to give up.
+    pub(super) async fn admit_waiting(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, ControllerError> {
+        let cancel = self.workers.cancellation_token();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(crate::network::NetworkError::ChannelClosed.into()),
+            slot = self.operations.clone().acquire_owned() => {
+                slot.map_err(|_| crate::network::NetworkError::ResourceUnavailable.into())
+            }
+        }
     }
     pub(super) fn admit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, ControllerError> {
         self.operations

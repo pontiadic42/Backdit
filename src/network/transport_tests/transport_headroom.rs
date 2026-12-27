@@ -406,3 +406,35 @@ async fn test_inbound_connection_per_subnet_cap_closes_fifth_connection_and_exem
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_upload_waits_while_other_uploads_use_every_slot() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let host = Disk::new(236).launch(true).await;
+        let owner = private_owner_disk(237, &host).launch(true).await;
+        owner_pool(&owner, &host)
+            .await
+            .discover(host.peer())
+            .await
+            .unwrap();
+        let controller = file_controller(&owner).await;
+        let input = owner.disk.temp.path().join("one-of-many.bin");
+        std::fs::write(&input, b"one of many files added at once".repeat(200)).unwrap();
+
+        let held = controller.owner_transfers().test_hold_operations(8);
+        let worker = controller.clone();
+        let mut upload = tokio::spawn(async move { worker.upload_file(input).await });
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), &mut upload)
+                .await
+                .is_err(),
+            "the upload must wait for its turn instead of pausing"
+        );
+        drop(held);
+        let file = upload.await.unwrap().unwrap();
+        assert!(owner.db.get_file(&file).is_ok());
+        assert_eq!(host.objects.usage().await.unwrap().object_count, 14);
+    })
+    .await
+    .expect("upload waits for a slot");
+}
