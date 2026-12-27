@@ -1,5 +1,85 @@
 use super::*;
 
+async fn fourteen_connected_hosts(first: u8, owner: &Node) -> Vec<Node> {
+    let mut hosts = Vec::new();
+    for entropy in first..first + 14 {
+        hosts.push(Disk::new(entropy).launch(false).await);
+    }
+    connect_hosts(owner, &hosts).await;
+    hosts
+}
+
+async fn connect_hosts(owner: &Node, hosts: &[Node]) {
+    for host in hosts {
+        // The connection from before a restart may not have been closed yet.
+        let mut attempts = 0;
+        while let Err(error) = owner_pool(owner, host).await.discover(host.peer()).await {
+            attempts += 1;
+            assert!(attempts < 20, "{error}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+}
+
+fn sentinel_for(
+    owner: &Node,
+    controller: &crate::controller::Controller,
+) -> crate::sentinel::Sentinel {
+    crate::sentinel::Sentinel::new(
+        owner.db.clone(),
+        owner.network.handle.clone(),
+        owner.disk.config.clone(),
+    )
+    .with_identity_bundle(owner.disk.identity.clone())
+    .with_placement_pool(controller.placement_clients())
+    .with_durability_monitor(controller.durability_monitor())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosts_that_lost_their_database_still_serve_the_pieces_on_their_disk() {
+    let owner = Disk::new(40).launch(false).await;
+    let hosts = fourteen_connected_hosts(41, &owner).await;
+    let controller = file_controller(&owner).await;
+    let input = owner.disk.temp.path().join("kept.bin");
+    let bytes = b"KEPT_BY_THE_HOSTS_".repeat(128);
+    tokio::fs::write(&input, &bytes).await.unwrap();
+    let file = controller.upload_file(input).await.unwrap();
+
+    let mut restarted = Vec::new();
+    for host in hosts {
+        let disk = host.stop().await;
+        std::fs::remove_file(disk.temp.path().join("metadata.redb")).unwrap();
+        restarted.push(disk.launch(false).await);
+    }
+    let hosts = restarted;
+    connect_hosts(&owner, &hosts).await;
+
+    let now = crate::common::time::unix_timestamp().unwrap();
+    sentinel_for(&owner, &controller)
+        .run_risk_based_audits(now + 5 * 3600)
+        .await;
+    for host in &hosts {
+        let stats = owner.db.get_peer(&host.peer().to_bytes()).unwrap().unwrap();
+        assert_eq!(stats.merkle_audits_fail + stats.full_fetch_audits_fail, 0);
+        assert!(!stats.is_cryptographically_banned(now), "{}", stats.score);
+    }
+    // Without the owner's own copies, the pieces must come from the hosts.
+    tokio::fs::remove_dir_all(owner.disk.temp.path().join("owned-cache"))
+        .await
+        .unwrap();
+    let controller = file_controller(&owner).await;
+    let output = owner.disk.temp.path().join("restored.bin");
+    controller
+        .download_file(file, output.clone())
+        .await
+        .unwrap();
+    assert_eq!(tokio::fs::read(output).await.unwrap(), bytes);
+    controller.delete_file_from_network(file).await.unwrap();
+    for host in &hosts {
+        assert_eq!(host.objects.usage().await.unwrap().object_count, 0);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_api_live_durability_distinguishes_restore_from_host_diversity_and_missing_objects()
  {

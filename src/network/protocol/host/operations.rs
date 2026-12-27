@@ -1,6 +1,68 @@
 use super::*;
 
 impl HostService {
+    /// The record of a hosted piece. If our database was lost or replaced by an older copy, the
+    /// record is made again from the piece on disk, so that its owner can still check, fetch and
+    /// delete it. The caller holds the lifecycle lock.
+    async fn hosted_record(
+        &self,
+        placement: crate::metadata::PlacementId,
+        owner: crate::account::AccountId,
+        recipient: [u8; 32],
+    ) -> io::Result<Option<crate::metadata::HostedPlacementRecord>> {
+        let db = self.metadata.clone();
+        if let Some(record) = self.db(move || db.get_hosted_placement(placement)).await? {
+            return Ok(Some(record));
+        }
+        let Some(object) = self
+            .objects
+            .get_sealed(placement)
+            .await
+            .map_err(object_error)?
+        else {
+            return Ok(None);
+        };
+        if object.owner() != owner || object.storage_recipient() != &recipient {
+            return Ok(None);
+        }
+        let sealed_size = object.sealed_bytes().len() as u64;
+        let source_size =
+            sealed_size.saturating_sub(crate::storage::sealing::SEALED_OVERHEAD as u64);
+        let receipt = StorageReceipt::sign(
+            ReceiptBinding {
+                placement_id: placement,
+                owner_account_id: owner,
+                storage_recipient_public_key: recipient,
+                source_size,
+                sealed_size,
+                sealed_root: object.sealed_root(),
+                sealed_audit_root: object.sealed_audit_root(),
+                // The original also covers a hash that only the owner knows. It is only used to
+                // recognise a repeated store request, which then gets a conflict.
+                store_fingerprint: crate::metadata::placement_store_fingerprint(
+                    placement,
+                    owner,
+                    recipient,
+                    source_size,
+                    object.sealed_root(),
+                ),
+            },
+            current_time()?,
+            self.identity.certificate(),
+            self.identity.device_keypair(),
+        )
+        .map_err(metadata_error)?;
+        let db = self.metadata.clone();
+        let record = self
+            .db(move || {
+                let prepared = db.prepare_hosted_placement(receipt)?;
+                db.commit_hosted_placement(&prepared)
+            })
+            .await?;
+        tracing::warn!(%placement, %owner, "Restored the missing record of a hosted piece");
+        Ok(Some(record))
+    }
+
     pub(super) async fn operation(
         &self,
         request: &mut Request,
@@ -413,9 +475,8 @@ impl HostService {
                         ));
                     }
                 }
-                let db = self.metadata.clone();
                 let record = self
-                    .db(move || db.get_hosted_placement(placement))
+                    .hosted_record(placement, owner, recipient)
                     .await?
                     .ok_or_else(not_found)?;
                 if record.receipt.host_account_id != self.host_account()
@@ -555,9 +616,8 @@ impl HostService {
                 }
             }
             RequestOperation::Delete { placement } => {
-                let db = self.metadata.clone();
                 let current = self
-                    .db(move || db.get_hosted_placement(placement))
+                    .hosted_record(placement, owner, recipient)
                     .await?
                     .ok_or_else(not_found)?;
                 if current.receipt.owner_account_id != owner
