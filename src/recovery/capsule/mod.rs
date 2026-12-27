@@ -48,6 +48,10 @@ pub const MAX_CAPSULE_CIPHERTEXT_BYTES: usize = 1024 * 1024;
 /// Maximum allowed serialized plaintext size for a Recovery Capsule (32 MiB).
 pub const MAX_CAPSULE_PLAINTEXT_BYTES: usize = 32 * 1024 * 1024;
 
+/// Maximum size of an offline export file's encrypted part (1 GiB). An export holds the whole
+/// catalog in one piece and never crosses the network, so the limits above do not apply to it.
+pub const MAX_EXPORT_CIPHERTEXT_BYTES: usize = 1024 * 1024 * 1024;
+
 /// Domain separation tag for canonical Recovery Capsule header digests (`prev_capsule_hash`
 /// and offline `backdit recovery checkpoint`).
 pub const CAPSULE_HASH_DOMAIN: &[u8] = b"backdit/recovery-capsule-hash/v1\0";
@@ -172,6 +176,13 @@ impl RecoveryCapsuleHeader {
 
     /// Verifies structural hash-chain invariants and the Ed25519 signature over the header bytes.
     pub fn verify_signature(&self) -> Result<(), RecoveryError> {
+        self.verify_signature_up_to(MAX_CAPSULE_CIPHERTEXT_BYTES)
+    }
+
+    pub(super) fn verify_signature_up_to(
+        &self,
+        max_ciphertext_bytes: usize,
+    ) -> Result<(), RecoveryError> {
         if self.magic != CAPSULE_MAGIC {
             return Err(RecoveryError::InvalidBackup("Invalid capsule magic".into()));
         }
@@ -206,10 +217,11 @@ impl RecoveryCapsuleHeader {
                 ));
             }
         }
-        if self.ciphertext_len > MAX_CAPSULE_CIPHERTEXT_BYTES as u64 {
-            return Err(RecoveryError::InvalidBackup(
-                "Capsule ciphertext exceeds 1 MiB ceiling".into(),
-            ));
+        if self.ciphertext_len > max_ciphertext_bytes as u64 {
+            return Err(RecoveryError::InvalidBackup(format!(
+                "Capsule ciphertext exceeds {} MiB ceiling",
+                max_ciphertext_bytes / (1024 * 1024)
+            )));
         }
         let msg = self.signing_message();
         if !AccountKeys::verify(self.owner_account_id, &msg, &self.signature) {
@@ -241,6 +253,13 @@ impl RecoveryCapsuleHeader {
 
     /// Decodes and validates a 261-byte header from wire/disk bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, RecoveryError> {
+        Self::decode_up_to(bytes, MAX_CAPSULE_CIPHERTEXT_BYTES)
+    }
+
+    pub(super) fn decode_up_to(
+        bytes: &[u8],
+        max_ciphertext_bytes: usize,
+    ) -> Result<Self, RecoveryError> {
         if bytes.len() != HEADER_SIZE {
             return Err(RecoveryError::InvalidBackup(format!(
                 "Header length mismatch: expected {}, got {}",
@@ -301,11 +320,6 @@ impl RecoveryCapsuleHeader {
                 "Capsule ciphertext must include AEAD authentication tag (>= 16 bytes)".into(),
             ));
         }
-        if ciphertext_len > MAX_CAPSULE_CIPHERTEXT_BYTES as u64 {
-            return Err(RecoveryError::InvalidBackup(
-                "Capsule ciphertext exceeds 1 MiB ceiling".into(),
-            ));
-        }
         let mut ciphertext_hash = [0u8; 32];
         ciphertext_hash.copy_from_slice(&bytes[165..197]);
         let mut signature = [0u8; 64];
@@ -326,7 +340,7 @@ impl RecoveryCapsuleHeader {
             ciphertext_hash,
             signature,
         };
-        header.verify_signature()?;
+        header.verify_signature_up_to(max_ciphertext_bytes)?;
         Ok(header)
     }
 
