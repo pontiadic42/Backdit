@@ -138,11 +138,9 @@ pub(crate) fn restore_pack_records(
     let mut members = transaction.open_table(TABLE_PACK_MEMBERS)?;
     for record in records {
         record.validate()?;
-        if !matches!(
-            record.state,
-            PackState::Committed | PackState::DeletePending
-        ) {
-            return Err(invalid());
+        // Indexes published by v0.1.23 and earlier can contain such packs.
+        if !record.is_recoverable() {
+            continue;
         }
         if let Some(old) = packs.get(record.id.as_bytes().as_slice())?
             && deserialize::<PackRecord>(old.value())? != *record
