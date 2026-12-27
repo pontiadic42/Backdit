@@ -167,6 +167,44 @@ async fn sentinel_risk_audits_penalize_and_enqueue_repair_on_missing_or_corrupt_
         let bytes = b"SENTINEL_V2_FAIL_REGRESSION_".repeat(128);
         tokio::fs::write(&input, &bytes).await.unwrap();
         let file = controller.upload_file(input).await.unwrap();
+
+        // A restore leaves its pieces on disk. A week later the cleanup removes them.
+        let output = owner.disk.temp.path().join("restored.bin");
+        controller
+            .download_file(file, output.clone())
+            .await
+            .unwrap();
+        assert!(controller.get_owned_cache_usage().await.unwrap() > 0);
+        assert_eq!(controller.clean_restored_shards().await.unwrap(), (0, 0));
+        let make_cache_old = || {
+            for hash in std::fs::read_dir(controller.shard_store.root())
+                .unwrap()
+                .filter_map(|bucket| std::fs::read_dir(bucket.unwrap().path()).ok())
+                .flatten()
+            {
+                std::fs::File::options()
+                    .write(true)
+                    .open(hash.unwrap().path())
+                    .unwrap()
+                    .set_modified(
+                        std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60),
+                    )
+                    .unwrap();
+            }
+        };
+        make_cache_old();
+        let (removed, _) = controller.clean_restored_shards().await.unwrap();
+        assert!(removed >= 8, "removed {removed}");
+        assert_eq!(controller.get_owned_cache_usage().await.unwrap(), 0);
+        // The file is still restorable, and its pieces are on disk again for the check below.
+        tokio::fs::remove_file(&output).await.unwrap();
+        controller
+            .download_file(file, output.clone())
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(&output).await.unwrap(), bytes);
+        make_cache_old();
+
         let backup = owner.db.get_backup_intent(file).unwrap().unwrap();
         let rows = owner
             .db
@@ -228,6 +266,9 @@ async fn sentinel_risk_audits_penalize_and_enqueue_repair_on_missing_or_corrupt_
             owner.db.repair_job(key).unwrap().is_some(),
             "sentinel failure must enqueue stripe repair"
         );
+        // With a repair waiting, old restored pieces are kept.
+        assert_eq!(controller.clean_restored_shards().await.unwrap(), (0, 0));
+        assert!(controller.get_owned_cache_usage().await.unwrap() > 0);
 
         // File health reflects degraded/at_risk status (13/14 verified).
         let (app, token) = file_api(&owner, controller.clone());
