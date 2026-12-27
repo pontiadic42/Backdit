@@ -191,7 +191,7 @@ pub struct Sentinel {
     /// Shared mutex serializing Recovery Capsule publish and segment repair with Controller.
     capsule_publish_lock: Arc<tokio::sync::Mutex<()>>,
     /// In-memory per-placement last-audited Unix timestamp for LRA + 1 random audit sweeps
-    /// (pruned each cycle to active committed placements; no `metadata.redb` schema change).
+    /// (pruned each cycle to active committed placements; reloaded from metadata after a restart).
     last_audited_placements:
         Arc<std::sync::Mutex<std::collections::HashMap<crate::metadata::PlacementId, u64>>>,
     /// In-memory count of consecutive "busy" audit replies per placement (pruned each cycle).
