@@ -29,6 +29,7 @@ mod reconcile;
 pub mod sealing;
 #[cfg(test)]
 mod tests;
+mod verify;
 
 pub use object::SealedHostedObject;
 pub(in crate::storage) use reconcile::sync_directory;
@@ -61,6 +62,8 @@ pub enum HostedStorageError {
     QuotaExceeded,
     #[error("Insufficient physical disk space for hosted object and reserve")]
     DiskFull,
+    #[error("The hosting drive did not return the data written to it")]
+    DriveUnreliable,
     #[error("Hosted storage worker failed: {0}")]
     Worker(#[from] tokio::task::JoinError),
     #[error("Capsule sequence {incoming} is stale (stored sequence is {stored})")]
@@ -97,6 +100,7 @@ pub(super) struct Inner {
     pub(super) config: Arc<RuntimeConfig>,
     pub(super) inventory: Mutex<Inventory>,
     pub(super) codec: super::outer::DiskCodec,
+    drive: verify::DriveHealth,
     // Exclusive root owner covers separate processes and independently opened stores.
     pub(super) _lock: File,
     #[cfg(test)]
@@ -146,6 +150,7 @@ impl HostedObjectStore {
                     config,
                     inventory: Mutex::new(inventory),
                     codec,
+                    drive: verify::DriveHealth::default(),
                     _lock: lock,
                     #[cfg(test)]
                     before_publish: Mutex::new(None),
@@ -224,6 +229,7 @@ impl HostedObjectStore {
                         Err(HostedStorageError::Conflict)
                     };
                 }
+                inner.drive.require_reliable()?;
                 let status = usage(&inner, &inventory)?;
                 check_admission(
                     &status,
@@ -247,6 +253,10 @@ impl HostedObjectStore {
                 if let Some(hook) = inner.before_publish.lock().unwrap().take() {
                     hook(&tmp)?;
                 }
+                // The caller signs a receipt for this piece: make sure the drive really has it.
+                inner
+                    .drive
+                    .verify_written(&inner.root, object.placement_id, &tmp, &bytes)?;
                 // Link publishes atomically without replacing an immutable placement.
                 // Same filesystem siblings; unsupported hard links fail, never overwrite.
                 fs::hard_link(&tmp, &path)?;
@@ -260,6 +270,9 @@ impl HostedObjectStore {
                 drop(guard);
                 sync_directory(parent)?;
                 sync_directory(&inner.root)?;
+                inner
+                    .drive
+                    .spot_check(&inner.root, object.placement_id, &inner.codec);
                 Ok(())
             })
             .await?

@@ -812,3 +812,69 @@ async fn store_capsule_supersession_succeeds_on_nearly_full_host_when_net_growth
 
     workers.shutdown(Duration::from_secs(5)).await.unwrap();
 }
+
+/// Overwrite a stored file the way a counterfeit drive does once it runs out of real space.
+fn damage(path: &Path) {
+    let len = fs::metadata(path).unwrap().len() as usize;
+    fs::write(path, vec![0; len]).unwrap();
+}
+
+#[tokio::test]
+async fn piece_the_drive_does_not_keep_is_never_acknowledged() {
+    let (store, _config, _dir) = store().await;
+    let kept = object(PlacementId::random());
+    store.put(kept.clone()).await.unwrap();
+    for _ in 0..2 {
+        store.set_before_publish(|tmp| {
+            damage(tmp);
+            Ok(())
+        });
+        let lost = object(PlacementId::random());
+        assert!(matches!(
+            store.put(lost.clone()).await,
+            Err(HostedStorageError::DriveUnreliable)
+        ));
+        assert!(!object_path(store.root(), lost.placement_id).exists());
+    }
+    // The drive has failed twice, so new pieces are refused even without another bad write.
+    assert!(matches!(
+        store.put(object(PlacementId::random())).await,
+        Err(HostedStorageError::DriveUnreliable)
+    ));
+    // What it did keep stays available, and retrying it is not an error.
+    store.put(kept.clone()).await.unwrap();
+    assert_eq!(
+        store.get_sealed(kept.placement_id).await.unwrap(),
+        Some(kept)
+    );
+    assert_eq!(store.usage().await.unwrap().object_count, 1);
+}
+
+#[tokio::test]
+async fn drive_that_overwrites_older_pieces_stops_accepting_new_ones() {
+    let (store, _config, _dir) = store().await;
+    let old = [(); 40].map(|_| object(PlacementId::random()));
+    for piece in &old {
+        store.put(piece.clone()).await.unwrap();
+    }
+    // One damaged piece can be bit rot and does not stop hosting.
+    damage(&object_path(store.root(), old[0].placement_id));
+    for _ in 0..40 {
+        store.put(object(PlacementId::random())).await.unwrap();
+    }
+    for piece in &old {
+        damage(&object_path(store.root(), piece.placement_id));
+    }
+    let mut refused = false;
+    for _ in 0..500 {
+        match store.put(object(PlacementId::random())).await {
+            Ok(()) => {}
+            Err(HostedStorageError::DriveUnreliable) => {
+                refused = true;
+                break;
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    assert!(refused, "damage to older pieces was never noticed");
+}
