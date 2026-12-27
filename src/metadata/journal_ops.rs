@@ -105,6 +105,8 @@ impl MetadataDb {
                 .transpose()?;
             if let Some(mut intent) = existing
                 && intent.policy == super::BackupPolicy::DegradedAlpha
+                // An unfinished repair was planned for the current policy; promote after it.
+                && !super::repair_plans::has_unfinished_plan_in_txn(&transaction, file_id)?
             {
                 intent.policy = super::BackupPolicy::IndependentHosts;
                 table.insert(
@@ -116,6 +118,38 @@ impl MetadataDb {
         }
         transaction.commit()?;
         Ok(changed)
+    }
+
+    /// Return an `IndependentHosts` backup to `DegradedAlpha`, so that repair may place a second
+    /// piece on a host when no unused host is left. Unfinished repair plans of the file follow
+    /// the new policy, because a plan is only valid for the exact intent it was made for.
+    pub(crate) fn relax_backup_policy_to_shared_hosts(
+        &self,
+        file_id: Uuid,
+        version: Uuid,
+    ) -> Result<super::BackupIntent, MetadataError> {
+        let mut transaction = self.begin_write_critical()?;
+        transaction.set_durability(Durability::Immediate)?;
+        let intent = {
+            let mut table = transaction.open_table(super::tables::TABLE_BACKUP_INTENTS)?;
+            let mut intent = table
+                .get(file_id.as_bytes().as_slice())?
+                .map(|val| deserialize::<super::BackupIntent>(val.value()))
+                .transpose()?
+                .filter(|intent| intent.file_version_id == version)
+                .ok_or_else(|| conflict("backup changed before its policy was relaxed"))?;
+            if intent.policy == super::BackupPolicy::IndependentHosts {
+                intent.policy = super::BackupPolicy::DegradedAlpha;
+                table.insert(
+                    file_id.as_bytes().as_slice(),
+                    serialize(&intent)?.as_slice(),
+                )?;
+            }
+            intent
+        };
+        super::repair_plans::set_unfinished_plan_policy_in_txn(&transaction, &intent)?;
+        transaction.commit()?;
+        Ok(intent)
     }
 
     pub fn get_placement(&self, id: PlacementId) -> Result<Option<PlacementRecord>, MetadataError> {

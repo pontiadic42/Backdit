@@ -577,6 +577,29 @@ impl Controller {
             )
             .await?;
 
+        // A small network may have no host left without a piece of this stripe. A second piece on
+        // one host is safer than a missing piece, so fall back to the shared placement that the
+        // configuration already allows for uploads. The rebalance restores 14 hosts later.
+        let share_hosts =
+            candidate_hosts.is_empty() && backup.policy == BackupPolicy::IndependentHosts && {
+                let network = &self.config.active().network;
+                network.mode == crate::config::NetworkMode::Open && network.allow_degraded_open_mesh
+            };
+        if share_hosts {
+            candidate_hosts = self
+                .select_candidate_hosts_with_subnets(
+                    backup.owner_account_id,
+                    &current_host_accounts,
+                    false,
+                    failed_indices.len(),
+                    Some(&surviving_subnet_counts),
+                    Some(&surviving_asn_counts),
+                    &mut repair_pool,
+                )
+                .await?;
+        }
+        let enforce_distinct = enforce_distinct && !share_hosts;
+
         // A host that just failed its piece must not get it back: the repair plan would be refused.
         // Where hosts may hold several pieces, the selection above does not exclude them.
         let mut failed_accounts = HashSet::new();
@@ -592,6 +615,22 @@ impl Controller {
             let missing = failed_indices.len().saturating_sub(candidate_hosts.len());
             candidate_hosts.extend(repair_pool.drain(..missing.min(repair_pool.len())));
         }
+
+        let relaxed_backup;
+        let backup = if share_hosts && !candidate_hosts.is_empty() {
+            let (file, version) = (key.file, key.version);
+            relaxed_backup = self
+                .metadata_work(move |db| db.relax_backup_policy_to_shared_hosts(file, version))
+                .await?;
+            self.invalidate_file_durability(key.file);
+            tracing::warn!(
+                ?key,
+                "No unused host is available for repair; hosts may now hold several pieces of this backup"
+            );
+            &relaxed_backup
+        } else {
+            backup
+        };
 
         // Pre-flight credit check (#4): skip local disk read & 64 MiB RS encoding when every
         // candidate host is already known to reject us with InsufficientCredit.
