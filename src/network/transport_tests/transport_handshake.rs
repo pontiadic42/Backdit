@@ -418,6 +418,39 @@ async fn production_v2_rejects_foreign_delete_and_wrong_host_account_then_reauth
     .unwrap();
 }
 
+/// v0.1.23 takes an unknown protocol for a failed check and bans the host, so the host itself has
+/// to make sure that it looks offline.
+#[tokio::test]
+async fn host_that_runs_a_direct_command_looks_offline_to_its_partners() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        for quic in [false, true] {
+            let host = Disk::new(64).launch(quic).await;
+            let owner = Disk::new(30).launch(quic).await;
+            let client = owner.client(&host).await;
+            let bytes = b"piece on a host that runs a direct command";
+            let hash = Sha256::digest(bytes).into();
+            let id = PlacementId::random();
+            let receipt = client.store(id, bytes, hash).await.unwrap();
+            client.audit(&receipt).await.unwrap();
+
+            let host = host.stop().await.launch_without_hosting(quic).await;
+            let client = owner.client(&host).await;
+            let error = client.audit(&receipt).await.unwrap_err();
+            assert!(
+                matches!(error, crate::network::NetworkError::PeerUnreachable(_)),
+                "{error}"
+            );
+
+            let host = host.stop().await.launch(quic).await;
+            owner.client(&host).await.audit(&receipt).await.unwrap();
+            owner.stop().await;
+            host.stop().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn production_v2_reopen_and_host_device_rotation_preserve_original_receipt() {
     tokio::time::timeout(Duration::from_secs(30), async {

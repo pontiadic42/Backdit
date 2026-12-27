@@ -97,19 +97,24 @@ impl Disk {
         self
     }
     async fn launch(self, quic: bool) -> Node {
-        self.launch_mode(quic, None).await
+        self.launch_mode(quic, None, true).await
+    }
+    /// Like a `--direct` command: connected, but not hosting.
+    async fn launch_without_hosting(self, quic: bool) -> Node {
+        self.launch_mode(quic, None, false).await
     }
     async fn launch_with_watermarks(
         self,
         quic: bool,
         watermarks: crate::network::headroom::Watermarks,
     ) -> Node {
-        self.launch_mode(quic, Some(watermarks)).await
+        self.launch_mode(quic, Some(watermarks), true).await
     }
     async fn launch_mode(
         mut self,
         quic: bool,
         watermarks: Option<crate::network::headroom::Watermarks>,
+        hosting: bool,
     ) -> Node {
         let cancel = CancellationToken::new();
         let guard = cancel.clone().drop_guard();
@@ -178,7 +183,7 @@ impl Disk {
                 self.config.clone(),
                 Some(db.clone()),
                 cancel.clone(),
-                Some(host.clone()),
+                hosting.then(|| host.clone()),
                 watermarks,
             ))
         } else {
@@ -188,7 +193,7 @@ impl Disk {
                 self.config.clone(),
                 Some(db.clone()),
                 cancel.clone(),
-                Some(host.clone()),
+                hosting.then(|| host.clone()),
             ))
         };
         Node {

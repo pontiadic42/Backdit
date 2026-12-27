@@ -147,16 +147,16 @@ pub(super) struct PlacementStreams {
     cpu: PlacementCpu,
 }
 impl PlacementStreams {
-    pub fn new(mut control: libp2p_stream::Control, host: bool) -> io::Result<Self> {
-        let incoming = if host {
-            Some(
-                control
-                    .accept(protocol::STREAM_PROTOCOL)
-                    .map_err(io::Error::other)?,
-            )
-        } else {
-            None
-        };
+    /// Also accepts streams while this node does not host, for example during a `--direct`
+    /// command. The network loop then closes them at once, which partners treat like a host that
+    /// is offline. If the protocol were unknown instead, their audits would count our pieces of
+    /// their files as lost, ban this node, and delete the pieces they host for it.
+    pub fn new(mut control: libp2p_stream::Control) -> io::Result<Self> {
+        let incoming = Some(
+            control
+                .accept(protocol::STREAM_PROTOCOL)
+                .map_err(io::Error::other)?,
+        );
         Ok(Self {
             control,
             incoming,
@@ -532,7 +532,7 @@ mod tests {
     #[tokio::test]
     async fn outbound_admission_bounds_jobs_and_disconnect_releases_pending_owner() {
         let behaviour = libp2p_stream::Behaviour::new();
-        let mut streams = PlacementStreams::new(behaviour.new_control(), false).unwrap();
+        let mut streams = PlacementStreams::new(behaviour.new_control()).unwrap();
         let now = protocol::wire::current_time().unwrap();
         let identity = crate::identity::IdentityBundle::from_mnemonic(
             &bip39::Mnemonic::from_entropy(&[91; 32]).unwrap(),
