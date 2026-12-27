@@ -286,7 +286,18 @@ impl Controller {
     }
 
     /// Publish the latest recovery capsule to bounded connected peers immediately.
+    ///
+    /// Fails with `NewerIndexElsewhere` if another computer with the same words published since.
     pub async fn publish_recovery_capsule(&self) -> Result<u64, crate::recovery::RecoveryError> {
+        self.publish_recovery_capsule_with(false).await
+    }
+
+    /// Publish the latest recovery capsule. `replace_newer_index` also replaces an index that
+    /// another computer with the same words published, which only the user may decide.
+    pub async fn publish_recovery_capsule_with(
+        &self,
+        replace_newer_index: bool,
+    ) -> Result<u64, crate::recovery::RecoveryError> {
         self.recovery_debounce
             .generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -306,6 +317,7 @@ impl Controller {
             0,
             crate::recovery::segment::RecoveryPublishConfig {
                 allow_degraded_hosts,
+                replace_newer_index,
                 ..crate::recovery::segment::RecoveryPublishConfig::default()
             },
         )

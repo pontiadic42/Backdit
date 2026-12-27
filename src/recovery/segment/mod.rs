@@ -67,6 +67,8 @@ pub struct RecoveryPublishConfig {
     /// When true (alpha `allow_degraded_open_mesh` or `friends_only` `allow_degraded_backups`),
     /// allow wrapping recovery segment shards round-robin across `< 14` available hosts.
     pub allow_degraded_hosts: bool,
+    /// Publish even if another installation of the same account published a newer index.
+    pub replace_newer_index: bool,
 }
 
 impl Default for RecoveryPublishConfig {
@@ -75,6 +77,7 @@ impl Default for RecoveryPublishConfig {
             target_segment_compressed_bytes: DEFAULT_CAPSULE_SEGMENT_TARGET_BYTES,
             compact_delta_count: DEFAULT_CAPSULE_DELTA_COMPACTION_COUNT,
             allow_degraded_hosts: false,
+            replace_newer_index: false,
         }
     }
 }

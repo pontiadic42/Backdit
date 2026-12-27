@@ -513,6 +513,45 @@ impl PlacementClient {
         }
     }
 
+    /// Header of the Recovery Capsule this host holds for our account, if it has a valid one.
+    pub async fn capsule_header(
+        &self,
+        locator: [u8; 32],
+    ) -> Result<Option<crate::recovery::capsule::RecoveryCapsuleHeader>, NetworkError> {
+        let reply = match self
+            .exchange_with_retry_policy(RequestOperation::GetCapsuleHeader { locator }, None, false)
+            .await
+        {
+            Err(NetworkError::PlacementRejected(super::RemoteError::NotFound)) => return Ok(None),
+            reply => reply?,
+        };
+        let ResponseOperation::CapsuleHeaderFound { header } = reply.control.body else {
+            return Ok(None);
+        };
+        let ours = header.verify_signature().is_ok()
+            && header.owner_account_id == self.identity.account().account_id()
+            && header.locator == locator
+            && header.subtype == crate::recovery::capsule::CAPSULE_SUBTYPE_ROOT;
+        Ok(ours.then_some(*header))
+    }
+
+    /// Content of the Recovery Capsule with this `header`, still encrypted and not verified.
+    pub async fn capsule_ciphertext(
+        &self,
+        header: &crate::recovery::capsule::RecoveryCapsuleHeader,
+    ) -> Result<Option<Vec<u8>>, NetworkError> {
+        let locator = header.locator;
+        let reply = self
+            .exchange_with_retry_policy(RequestOperation::GetCapsule { locator }, None, false)
+            .await?;
+        Ok(match reply.control.body {
+            ResponseOperation::CapsuleFound { header: found } if *found == *header => {
+                Some(reply.payload.to_vec())
+            }
+            _ => None,
+        })
+    }
+
     /// Store an owner-signed Recovery Capsule over the shared authenticated `PlacementClient` session.
     /// Does not retry `PeerUnreachable` multiple times so 24-replica fanouts fail fast onto healthy hosts.
     pub async fn store_capsule(
