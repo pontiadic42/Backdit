@@ -169,18 +169,6 @@ impl SkippedEntries {
     }
 }
 
-#[cfg(windows)]
-fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-#[cfg(not(windows))]
-fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
-    false
-}
-
 fn collect_local_dir_files(
     dir: &std::path::Path,
     protected_roots: &[std::path::PathBuf],
@@ -219,7 +207,9 @@ fn collect_local_dir_files(
                 continue;
             }
         };
-        if sym_meta.file_type().is_symlink() || is_reparse_point(&sym_meta) {
+        // On Windows this covers junctions too. Other reparse points are ordinary files and
+        // folders, for example the ones OneDrive manages.
+        if sym_meta.file_type().is_symlink() {
             skipped.add(&path, "links are not followed");
             continue;
         }
