@@ -355,7 +355,7 @@ fn repair_plan_preparation_and_discovery_tracks_active_state() {
     };
 
     let prepared = db
-        .prepare_repair_plan(&claim, &guard, &plan, 110, &config)
+        .prepare_repair_plan(&claim, &guard, &plan, 110, &config, false)
         .unwrap();
     assert_eq!(prepared, plan);
     let loaded = db.repair_plan(plan.id).unwrap().unwrap();
@@ -489,7 +489,7 @@ fn retarget_repair_replacement_preserves_created_at_and_commits_cleanly() {
         }],
     };
     let prepared = db
-        .prepare_repair_plan(&claim, &guard, &plan, 110, &config)
+        .prepare_repair_plan(&claim, &guard, &plan, 110, &config, false)
         .unwrap();
     assert_eq!(prepared.created_at, 110);
 
@@ -635,7 +635,7 @@ fn complete_healthy_repair_claim_abandons_plan_and_clears_job_and_pressure() {
             outcome: ReplacementOutcome::Pending,
         }],
     };
-    db.prepare_repair_plan(&claim, &guard, &plan, claim_now, &config)
+    db.prepare_repair_plan(&claim, &guard, &plan, claim_now, &config, false)
         .unwrap();
 
     let before_pressure = db
