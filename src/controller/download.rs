@@ -9,6 +9,7 @@ use tokio::io::AsyncWriteExt;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::common::fs::sibling_temp_name;
 use crate::config::{NetworkMode, REPAIR_THRESHOLD, TOTAL_SHARDS};
 use crate::metadata::{FileManifest, TransferDirection, TransferProgress, TransferStatus};
 use crate::vault::{self, ChunkManifest, Shard};

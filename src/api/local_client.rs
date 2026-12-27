@@ -519,8 +519,8 @@ impl DaemonClient {
         mut on_progress: impl FnMut(f64),
     ) -> Result<TransferOutcome, DaemonClientError> {
         let abs = std::path::absolute(output)?;
-        let (dir, name) = match (abs.parent(), abs.file_name()) {
-            (Some(d), Some(n)) => (d.to_path_buf(), n.to_string_lossy().into_owned()),
+        let dir = match (abs.parent(), abs.file_name()) {
+            (Some(d), Some(_)) => d.to_path_buf(),
             _ => {
                 return Err(DaemonClientError::Protocol(format!(
                     "output path {} has no file name",
