@@ -89,9 +89,11 @@ pub(super) fn check_admission(
     Ok(())
 }
 /// `claim_root` writes this marker once; it disappears together with the drive.
-pub(super) fn root_is_attached(root: &Path, lock: &File) -> bool {
+pub(super) fn root_is_attached(root: &Path, lock: &Option<File>) -> bool {
     fs::read(root.join("store.kind")).is_ok_and(|kind| kind == STORE_KIND)
-        && is_opened_store(root, lock)
+        && lock
+            .as_ref()
+            .is_some_and(|lock| is_opened_store(root, lock))
 }
 /// False when a drive was mounted over the folder that this store opened. Its pieces can be read,
 /// but the inventory does not know them, so nothing may be added before a restart.
@@ -110,7 +112,7 @@ fn is_opened_store(_root: &Path, _lock: &File) -> bool {
 }
 /// Refuse to create folders in an empty mount point, which would fill the system disk with
 /// pieces that become unreachable as soon as the hosting drive is mounted again.
-pub(super) fn require_attached(root: &Path, lock: &File) -> Result<(), HostedStorageError> {
+pub(super) fn require_attached(root: &Path, lock: &Option<File>) -> Result<(), HostedStorageError> {
     if root_is_attached(root, lock) {
         return Ok(());
     }

@@ -251,7 +251,7 @@ impl HostedObjectStore {
     pub(crate) async fn is_attached(&self) -> bool {
         let inner = self.inner.clone();
         self.workers
-            .spawn_blocking(move || root_is_attached(&inner.root, &inner._lock))
+            .spawn_blocking(move || root_is_attached(&inner.root, &inner.lock))
             .await
             .unwrap_or(true)
     }
@@ -317,7 +317,7 @@ impl HostedObjectStore {
                 let parent = path.parent().ok_or(HostedStorageError::InvalidObject(
                     "missing object parent directory",
                 ))?;
-                require_attached(&inner.root, &inner._lock)?;
+                require_attached(&inner.root, &inner.lock)?;
                 fs::create_dir_all(parent)?;
                 reject_symlink(parent)?;
                 let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
@@ -522,7 +522,7 @@ impl HostedObjectStore {
                 let mut inventory = inner.inventory.lock().unwrap_or_else(|e| e.into_inner());
                 let status = usage(&inner, &inventory)?;
 
-                require_attached(&inner.root, &inner._lock)?;
+                require_attached(&inner.root, &inner.lock)?;
                 let capsules_dir = inner.root.join("capsules");
                 fs::create_dir_all(&capsules_dir)?;
                 let path = capsules_dir.join(&filename);
