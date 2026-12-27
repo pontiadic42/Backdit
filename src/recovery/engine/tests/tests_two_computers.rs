@@ -333,20 +333,25 @@ async fn a_lost_or_older_database_gets_the_newer_file_list_back() {
         crate::recovery::lost_database::PublishedIndexRecord::new(config_dir.path(), account);
     current.add_file("one.txt");
     current.publish().await.unwrap();
-    assert!(!record.is_newer_than(&current.db, now).unwrap());
+    assert!(record.is_newer_than(&current.db, now).unwrap().is_none());
     record.update(&current.db).unwrap();
 
     // `older` stands for a copy of the database from this moment, `lost` for an empty one.
     let older = swarm.computer(44, "older");
     older.restore(Default::default()).await.unwrap();
-    assert!(!record.is_newer_than(&older.db, now).unwrap());
+    assert!(record.is_newer_than(&older.db, now).unwrap().is_none());
     current.add_file("two.txt");
     current.publish().await.unwrap();
     record.update(&current.db).unwrap();
     let lost = swarm.computer(44, "lost");
 
     for (computer, new_file) in [(older, "three.txt"), (lost, "four.txt")] {
-        assert!(record.is_newer_than(&computer.db, now).unwrap());
+        assert_eq!(record.is_newer_than(&computer.db, now).unwrap(), Some(now));
+        // A restart does not start the wait again.
+        assert_eq!(
+            record.is_newer_than(&computer.db, now + 3600).unwrap(),
+            Some(now)
+        );
         assert!(!computer.db.is_recovery_index_known().unwrap());
         computer.add_file(new_file);
         assert!(matches!(
@@ -371,7 +376,7 @@ async fn a_lost_or_older_database_gets_the_newer_file_list_back() {
         config_dir.path(),
         other.identity.account().account_id(),
     );
-    assert!(!record.is_newer_than(&other.db, now).unwrap());
+    assert!(record.is_newer_than(&other.db, now).unwrap().is_none());
 }
 
 #[tokio::test]

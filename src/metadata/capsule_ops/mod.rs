@@ -129,10 +129,14 @@ impl MetadataDb {
         self.set_recovery_marker(SEQUENCE_TO_RESTORE_KEY, &sequence.to_be_bytes())
     }
 
+    pub(crate) fn recovery_sequence_to_restore(&self) -> Result<u64, MetadataError> {
+        let raw = self.recovery_marker(SEQUENCE_TO_RESTORE_KEY)?;
+        Ok(crate::common::bytes::read_array::<8>(&raw, 0).map_or(0, u64::from_be_bytes))
+    }
+
     /// Whether nothing is left to restore. New backups alone do not mean that.
     pub fn is_recovery_index_known(&self) -> Result<bool, MetadataError> {
-        let raw = self.recovery_marker(SEQUENCE_TO_RESTORE_KEY)?;
-        let wanted = crate::common::bytes::read_array::<8>(&raw, 0).map_or(0, u64::from_be_bytes);
+        let wanted = self.recovery_sequence_to_restore()?;
         Ok(self
             .load_local_recovery_state()?
             .published_root

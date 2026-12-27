@@ -45,17 +45,25 @@ impl PublishedIndexRecord {
     }
 
     /// Whether this installation published an index that is newer than anything the database
-    /// knows. The database then waits for that index before it publishes again.
-    pub fn is_newer_than(&self, db: &MetadataDb, now: u64) -> Result<bool, MetadataError> {
+    /// knows. The database then waits for that index before it publishes again. Returns since
+    /// when it waits: restarting must not start the wait again, or it might never end.
+    pub fn is_newer_than(&self, db: &MetadataDb, now: u64) -> Result<Option<u64>, MetadataError> {
         let published = self.sequence();
         let known = db
             .last_published_capsule_seq()?
             .max(db.acknowledged_recovery_sequence()?);
         if published <= known {
-            return Ok(false);
+            return Ok(None);
         }
+        // A wait for another index says nothing about this one.
+        let waiting = if db.recovery_sequence_to_restore()? == published {
+            db.recovery_restore_pending_since()?
+        } else {
+            None
+        };
+        let since = waiting.map_or(now, |since| since.min(now));
         db.set_recovery_sequence_to_restore(published)?;
-        db.set_recovery_restore_pending(now)?;
-        Ok(true)
+        db.set_recovery_restore_pending(since)?;
+        Ok(Some(since))
     }
 }
