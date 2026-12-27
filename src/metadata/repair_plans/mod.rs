@@ -181,6 +181,9 @@ impl MetadataDb {
         plan: &RepairPlan,
         now: u64,
         config: &crate::config::RepairConfig,
+        // The caller already rebuilt every piece from the owner's original file and
+        // matched the recorded hashes, so surviving peers are not the repair source.
+        local_source_verified: bool,
     ) -> Result<RepairPlan, MetadataError> {
         config.validate().map_err(|e| invalid(&e.to_string()))?;
         let mut tx = self.begin_write_critical()?;
@@ -251,7 +254,9 @@ impl MetadataDb {
                 verified[row.shard_index as usize] = true;
             }
         }
-        if verified.into_iter().filter(|v| *v).count() < crate::config::ERASURE_K {
+        if !local_source_verified
+            && verified.into_iter().filter(|v| *v).count() < crate::config::ERASURE_K
+        {
             return Err(invalid(
                 "repair preparation lacks eight verified source indices",
             ));
