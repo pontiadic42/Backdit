@@ -326,6 +326,38 @@ impl MetadataDb {
         Ok(())
     }
 
+    /// Persist the local-only original paths of all members of a pack at once.
+    pub(crate) fn set_local_source_paths(
+        &self,
+        paths: &[(Uuid, std::path::PathBuf)],
+    ) -> Result<(), MetadataError> {
+        let write_txn = self.begin_write_critical()?;
+        {
+            let mut table = write_txn.open_table(TABLE_LOCAL_SOURCES)?;
+            for (id, path) in paths {
+                // Without a UTF-8 path, repair simply rebuilds from the peers.
+                if let Some(path) = path.to_str() {
+                    table.insert(id.as_bytes().as_slice(), path.as_bytes())?;
+                }
+            }
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    /// Forget the local-only original paths of all members of a deleted pack.
+    pub(crate) fn delete_local_source_paths(&self, ids: &[Uuid]) -> Result<(), MetadataError> {
+        let write_txn = self.begin_write_critical()?;
+        {
+            let mut table = write_txn.open_table(TABLE_LOCAL_SOURCES)?;
+            for id in ids {
+                table.remove(id.as_bytes().as_slice())?;
+            }
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
     /// Look up the optional local-only source path for a file.
     pub fn get_local_source_path(
         &self,

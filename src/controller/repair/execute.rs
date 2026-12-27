@@ -482,14 +482,14 @@ impl Controller {
             return Ok(RepairOutcome::AlreadyHealthy);
         }
 
-        // Peers alone can no longer rebuild this stripe, but the owner's original file may.
+        // Peers alone can no longer rebuild this stripe, but the owner's originals may.
         let below_threshold = || ControllerError::DownloadFailed {
             chunk_index: key.stripe,
             fetched: verified_count,
             needed: REPAIR_THRESHOLD,
         };
         let needs_local_source = verified_count < REPAIR_THRESHOLD;
-        if needs_local_source && self.local_source_path(manifest).await.is_none() {
+        if needs_local_source && !self.may_have_local_source(manifest).await {
             return Err(below_threshold());
         }
 
