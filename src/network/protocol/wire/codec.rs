@@ -17,6 +17,19 @@ impl std::fmt::Debug for PlacementCodec {
         f.write_str("PlacementCodec")
     }
 }
+/// A request whose peer, and session unless it is a handshake, are already checked, but whose
+/// body has not been read.
+pub(crate) struct RequestHead {
+    control: RequestControl,
+    length: usize,
+    permit: Option<RequestPermit>,
+}
+impl RequestHead {
+    /// Whether the sender proved its account before, rather than still doing so.
+    pub(crate) fn has_session(&self) -> bool {
+        self.permit.is_some()
+    }
+}
 impl PlacementCodec {
     pub fn with_admission(admission: Arc<Admission>) -> Self {
         Self {
@@ -61,6 +74,7 @@ impl PlacementCodec {
         Ok(response)
     }
 
+    #[cfg(test)]
     pub(crate) async fn read_stream_request<T: AsyncRead + Unpin + Send>(
         &mut self,
         io: &mut T,
@@ -74,6 +88,15 @@ impl PlacementCodec {
         io: &mut T,
         peer: Option<PeerId>,
     ) -> io::Result<Request> {
+        let head = self.read_request_head(io, peer).await?;
+        self.read_request_body(io, peer, head).await
+    }
+
+    pub(crate) async fn read_request_head<T: AsyncRead + Unpin + Send>(
+        &mut self,
+        io: &mut T,
+        peer: Option<PeerId>,
+    ) -> io::Result<RequestHead> {
         let (control, length) = read_control(io, 1).await?;
         let control: RequestControl = serde_json::from_slice(&control).map_err(|_| invalid())?;
         let now = current_time()?;
@@ -113,6 +136,24 @@ impl PlacementCodec {
         {
             return Err(denied());
         }
+        Ok(RequestHead {
+            control,
+            length,
+            permit,
+        })
+    }
+
+    pub(crate) async fn read_request_body<T: AsyncRead + Unpin + Send>(
+        &mut self,
+        io: &mut T,
+        peer: Option<PeerId>,
+        head: RequestHead,
+    ) -> io::Result<Request> {
+        let RequestHead {
+            control,
+            length,
+            permit,
+        } = head;
         let mut payload = if length == 0 {
             None
         } else {
