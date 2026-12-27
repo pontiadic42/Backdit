@@ -341,8 +341,8 @@ pub struct PublishRecoveryQuery {
 
 /// POST /api/v1/recovery/publish - Trigger on-demand recovery capsule publishing
 ///
-/// Answers `409 Conflict` if another computer with the same words published a newer index,
-/// unless `?replace=true`.
+/// Answers `409 Conflict` if another computer with the same words published a newer index, or
+/// if the index of a recovered account is not restored yet, unless `?replace=true`.
 pub async fn publish_recovery_handler(
     State(state): State<Arc<ApiState>>,
     Query(query): Query<PublishRecoveryQuery>,
@@ -358,7 +358,8 @@ pub async fn publish_recovery_handler(
         .publish_recovery_capsule_with(query.replace)
         .await
         .map_err(|e| match e {
-            crate::recovery::RecoveryError::NewerIndexElsewhere { .. } => {
+            crate::recovery::RecoveryError::NewerIndexElsewhere { .. }
+            | crate::recovery::RecoveryError::RestorePending => {
                 ApiError::new(StatusCode::CONFLICT, e.to_string())
             }
             e => ApiError::from_source(StatusCode::INTERNAL_SERVER_ERROR, e, "recovery"),
