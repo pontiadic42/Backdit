@@ -26,16 +26,12 @@ pub(crate) fn is_remote_repair_failure(err: &ControllerError) -> bool {
     )
 }
 
+/// Whether another host should get the piece. Only problems on this computer stop the repair:
+/// the repair plan is saved, so a host that keeps failing would otherwise block it for good.
 fn is_repair_store_failover_error(err: &NetworkError) -> bool {
-    matches!(
+    !matches!(
         err,
-        NetworkError::PlacementRejected(
-            RemoteError::BootstrapOnly
-                | RemoteError::InsufficientCredit
-                | RemoteError::QuotaExceeded
-        ) | NetworkError::Protocol(_)
-            | NetworkError::PeerUnreachable(_)
-            | NetworkError::NotHosting(_)
+        NetworkError::ResourceUnavailable | NetworkError::Shutdown(_) | NetworkError::ChannelClosed
     )
 }
 
@@ -885,6 +881,60 @@ impl Controller {
                             }
                         }
                     }
+
+                    if let Some(receipt) = &receipt_opt {
+                        crate::metrics::add_peer_upload_bytes(shard_data.len() as u64);
+                        self.owner_transfers.verify_binding(&rep.pending, receipt)?;
+
+                        // Verify Get
+                        if let Some(bw) = self.bandwidth.as_ref() {
+                            let now = crate::common::time::unix_timestamp().unwrap_or(0);
+                            let bw_cfg = self.config.active().bandwidth;
+                            let is_emergency = crate::config::TOTAL_SHARDS
+                                .saturating_sub(failed_indices.len())
+                                <= crate::config::REPAIR_THRESHOLD + 1;
+                            let _ = bw
+                                .acquire_repair(
+                                    receipt.sealed_size as usize,
+                                    &bw_cfg,
+                                    is_emergency,
+                                    now,
+                                )
+                                .await;
+                        }
+                        let mut verify_attempt = 0;
+                        loop {
+                            verify_attempt += 1;
+                            match client.get_verified(receipt, rep.pending.source_hash).await {
+                                Ok(_) => {
+                                    crate::metrics::inc_repaired_shard();
+                                    crate::metrics::add_peer_download_bytes(receipt.sealed_size);
+                                    self.owner_transfers.db.record_bilateral_traffic(
+                                        client.endpoint().account,
+                                        0,
+                                        receipt.sealed_size,
+                                    );
+                                    break;
+                                }
+                                Err(NetworkError::ResourceUnavailable)
+                                | Err(NetworkError::PlacementRejected(
+                                    RemoteError::ResourceUnavailable,
+                                )) if verify_attempt < 5 => {
+                                    tokio::time::sleep(tokio::time::Duration::from_millis(500))
+                                        .await;
+                                    continue;
+                                }
+                                Err(e) if is_repair_store_failover_error(&e) => {
+                                    failover_err = Some(e);
+                                    break;
+                                }
+                                Err(e) => {
+                                    fatal_err = Some(e.into());
+                                    break 'replacements;
+                                }
+                            }
+                        }
+                    }
                     receipt_opt
                 } else {
                     None
@@ -1049,56 +1099,6 @@ impl Controller {
                     ));
                     break 'replacements;
                 };
-                let Some(client) = client else {
-                    fatal_err = Some(ControllerError::Internal(
-                        "repair client missing after store".into(),
-                    ));
-                    break 'replacements;
-                };
-
-                crate::metrics::add_peer_upload_bytes(shard_data.len() as u64);
-                crate::metrics::inc_repaired_shard();
-                self.owner_transfers
-                    .verify_binding(&rep.pending, &receipt)?;
-
-                // Verify Get
-                if let Some(bw) = self.bandwidth.as_ref() {
-                    let now = crate::common::time::unix_timestamp().unwrap_or(0);
-                    let bw_cfg = self.config.active().bandwidth;
-                    let is_emergency = crate::config::TOTAL_SHARDS
-                        .saturating_sub(failed_indices.len())
-                        <= crate::config::REPAIR_THRESHOLD + 1;
-                    let _ = bw
-                        .acquire_repair(receipt.sealed_size as usize, &bw_cfg, is_emergency, now)
-                        .await;
-                }
-                let mut verify_attempt = 0;
-                loop {
-                    verify_attempt += 1;
-                    match client.get_verified(&receipt, rep.pending.source_hash).await {
-                        Ok(_) => {
-                            crate::metrics::add_peer_download_bytes(receipt.sealed_size);
-                            self.owner_transfers.db.record_bilateral_traffic(
-                                client.endpoint().account,
-                                0,
-                                receipt.sealed_size,
-                            );
-                            break;
-                        }
-                        Err(NetworkError::ResourceUnavailable)
-                        | Err(NetworkError::PlacementRejected(RemoteError::ResourceUnavailable))
-                            if verify_attempt < 5 =>
-                        {
-                            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-                            continue;
-                        }
-                        Err(e) => {
-                            fatal_err = Some(e.into());
-                            break 'replacements;
-                        }
-                    }
-                }
-
                 let mut committed = rep.pending.clone();
                 let commit_now = crate::common::time::unix_timestamp()?;
                 committed.receipt = Some(receipt);
