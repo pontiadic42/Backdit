@@ -44,6 +44,87 @@ fn pending_backup_intent_bounds(file: Uuid) -> ([u8; 32], [u8; 32]) {
     (low, high)
 }
 
+/// Schedules the deletion of all pieces of a file version that another version replaces.
+pub(super) fn retire_version_in_transaction(
+    transaction: &redb::WriteTransaction,
+    prior: &BackupIntent,
+    not_before: u64,
+    dirty_keys: &mut Vec<super::DirtyRecoveryKey>,
+) -> Result<Vec<super::summary_counters::LedgerDelta>, MetadataError> {
+    // Purge stale V1 repair jobs without marking file_id in TABLE_BACKUP_DELETIONS
+    // (V2 is live and must remain repairable).
+    super::repair_ops::purge_repair_jobs_for_version(
+        transaction,
+        prior.file_id,
+        prior.file_version_id,
+    )?;
+    // Durably prepare JournalKind::Delete entries for every committed V1 placement inside
+    // this same Immediate transaction so Sentinel::reap_pending_deletes guarantees
+    // retirement even across a crash or Phase 2 network error.
+    let mut low = [0u8; 74];
+    let mut high = [u8::MAX; 74];
+    low[..16].copy_from_slice(prior.file_id.as_bytes());
+    low[16..32].copy_from_slice(prior.file_version_id.as_bytes());
+    high[..16].copy_from_slice(prior.file_id.as_bytes());
+    high[16..32].copy_from_slice(prior.file_version_id.as_bytes());
+    let mut v1_placements = Vec::new();
+    let mut seen_pids = HashSet::new();
+    {
+        let index_table = transaction.open_table(TABLE_PLACEMENT_INDEX)?;
+        let placements_table = transaction.open_table(TABLE_PLACEMENTS)?;
+        for item in index_table.range(low.as_slice()..=high.as_slice())? {
+            let (key, _) = item?;
+            if key.value().len() != 74 {
+                return Err(invalid("invalid placement index key"));
+            }
+            let pid = PlacementId::from_bytes(
+                key.value()[42..]
+                    .try_into()
+                    .map_err(|_| invalid("invalid placement id in index"))?,
+            );
+            if !seen_pids.insert(pid) {
+                continue;
+            }
+            if let Some(raw) = placements_table.get(pid.as_bytes().as_slice())? {
+                let row: PlacementRecord = deserialize(raw.value())?;
+                if row.state == PlacementState::Committed && row.receipt.is_some() {
+                    v1_placements.push(row);
+                }
+            }
+        }
+    }
+    if v1_placements.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now_ts = crate::common::time::unix_timestamp()
+        .unwrap_or(not_before)
+        .max(not_before);
+    let mut prepared_entries: Vec<(super::JournalEntry, [PlacementRecord; 1])> =
+        Vec::with_capacity(v1_placements.len());
+    for mut row in v1_placements {
+        let ts = now_ts.max(row.updated_at);
+        row.state = PlacementState::DeletePending;
+        row.updated_at = ts;
+        dirty_keys.push(super::DirtyRecoveryKey::Placement(row.id));
+        let entry = super::JournalEntry {
+            id: Uuid::new_v4(),
+            owner_account_id: row.owner_account_id,
+            kind: super::JournalKind::Delete,
+            state: super::JournalState::Prepared,
+            revision: 0,
+            placements: vec![row.id],
+            created_at: ts,
+            updated_at: ts,
+        };
+        prepared_entries.push((entry, [row]));
+    }
+    let batch: Vec<(&super::JournalEntry, &[PlacementRecord])> = prepared_entries
+        .iter()
+        .map(|(e, p)| (e, p.as_slice()))
+        .collect();
+    super::journal_ops::prepare_journals_in_transaction_with_deltas(transaction, &batch, dirty_keys)
+}
+
 impl MetadataDb {
     pub fn delete_journal_for_placement(
         &self,
@@ -520,81 +601,12 @@ impl MetadataDb {
         }
         let mut ledger_deltas = Vec::new();
         if let Some(ref prior) = superseded_intent {
-            // Purge stale V1 repair jobs without marking file_id in TABLE_BACKUP_DELETIONS
-            // (V2 is live and must remain repairable).
-            super::repair_ops::purge_repair_jobs_for_version(
+            ledger_deltas = retire_version_in_transaction(
                 &transaction,
-                prior.file_id,
-                prior.file_version_id,
+                prior,
+                transfer.updated_at,
+                &mut dirty_keys,
             )?;
-            // Durably prepare JournalKind::Delete entries for every committed V1 placement inside
-            // this same Immediate transaction so Sentinel::reap_pending_deletes guarantees
-            // retirement even across a crash or Phase 2 network error.
-            let mut low = [0u8; 74];
-            let mut high = [u8::MAX; 74];
-            low[..16].copy_from_slice(prior.file_id.as_bytes());
-            low[16..32].copy_from_slice(prior.file_version_id.as_bytes());
-            high[..16].copy_from_slice(prior.file_id.as_bytes());
-            high[16..32].copy_from_slice(prior.file_version_id.as_bytes());
-            let mut v1_placements = Vec::new();
-            let mut seen_pids = HashSet::new();
-            {
-                let index_table = transaction.open_table(TABLE_PLACEMENT_INDEX)?;
-                let placements_table = transaction.open_table(TABLE_PLACEMENTS)?;
-                for item in index_table.range(low.as_slice()..=high.as_slice())? {
-                    let (key, _) = item?;
-                    if key.value().len() != 74 {
-                        return Err(invalid("invalid placement index key"));
-                    }
-                    let pid = PlacementId::from_bytes(
-                        key.value()[42..]
-                            .try_into()
-                            .map_err(|_| invalid("invalid placement id in index"))?,
-                    );
-                    if !seen_pids.insert(pid) {
-                        continue;
-                    }
-                    if let Some(raw) = placements_table.get(pid.as_bytes().as_slice())? {
-                        let row: PlacementRecord = deserialize(raw.value())?;
-                        if row.state == PlacementState::Committed && row.receipt.is_some() {
-                            v1_placements.push(row);
-                        }
-                    }
-                }
-            }
-            if !v1_placements.is_empty() {
-                let now_ts = crate::common::time::unix_timestamp()
-                    .unwrap_or(transfer.updated_at)
-                    .max(transfer.updated_at);
-                let mut prepared_entries: Vec<(super::JournalEntry, [PlacementRecord; 1])> =
-                    Vec::with_capacity(v1_placements.len());
-                for mut row in v1_placements {
-                    let ts = now_ts.max(row.updated_at);
-                    row.state = PlacementState::DeletePending;
-                    row.updated_at = ts;
-                    dirty_keys.push(super::DirtyRecoveryKey::Placement(row.id));
-                    let entry = super::JournalEntry {
-                        id: Uuid::new_v4(),
-                        owner_account_id: row.owner_account_id,
-                        kind: super::JournalKind::Delete,
-                        state: super::JournalState::Prepared,
-                        revision: 0,
-                        placements: vec![row.id],
-                        created_at: ts,
-                        updated_at: ts,
-                    };
-                    prepared_entries.push((entry, [row]));
-                }
-                let batch: Vec<(&super::JournalEntry, &[PlacementRecord])> = prepared_entries
-                    .iter()
-                    .map(|(e, p)| (e, p.as_slice()))
-                    .collect();
-                ledger_deltas = super::journal_ops::prepare_journals_in_transaction_with_deltas(
-                    &transaction,
-                    &batch,
-                    &mut dirty_keys,
-                )?;
-            }
         }
         super::capsule_ops::record_dirty_keys_in_txn(&transaction, &dirty_keys)?;
         let commit_token = self.summary_counters.begin_commit();
@@ -978,6 +990,7 @@ mod overwrite_intent_tests {
             expires_at: None,
         };
         db.finish_backup(&manifest_v1, &transfer_v1).unwrap();
+        let index_v1 = db.export_recovery_payload().unwrap();
         let repair_key = crate::metadata::repair_policy::RepairKey {
             file: file_id,
             version: v1,
@@ -1029,6 +1042,7 @@ mod overwrite_intent_tests {
         let manifest_v2 = FileManifest {
             content_hash: [0x22; 32],
             nonce: [0x22; 24],
+            created_at: now + 1,
             ..manifest_v1
         };
         let superseded = db
@@ -1053,5 +1067,22 @@ mod overwrite_intent_tests {
         assert_eq!(unfinished_deletes.len(), crate::config::TOTAL_SHARDS);
         assert!(db.repair_job(repair_key).unwrap().is_none());
         assert!(!db.is_backup_deleting(file_id).unwrap());
+
+        // A copy of the database from before the overwrite changes to V2 when it restores the
+        // newer index. The older index does not bring V1 back.
+        let index_v2 = db.export_recovery_payload().unwrap();
+        let older = MetadataDb::open_in_memory(&crate::config::MetadataConfig::default()).unwrap();
+        older.hydrate_recovery_capsule(&index_v1).unwrap();
+        for index in [&index_v2, &index_v1] {
+            older.hydrate_recovery_capsule(index).unwrap();
+            assert_eq!(older.get_file(&file_id).unwrap().content_hash, [0x22; 32]);
+            let intent = older.get_backup_intent(file_id).unwrap().unwrap();
+            assert_eq!(intent.file_version_id, v2);
+            let v1_piece = older.get_placement(v1_pid).unwrap().unwrap();
+            assert_eq!(v1_piece.state, PlacementState::DeletePending);
+            let published = older.export_recovery_payload().unwrap().placements;
+            assert_eq!(published.len(), crate::config::TOTAL_SHARDS);
+            assert!(published.iter().all(|p| p.file_version_id == v2));
+        }
     }
 }

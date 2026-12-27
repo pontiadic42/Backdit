@@ -6,6 +6,7 @@
 pub mod capsule;
 pub mod checkpoint;
 pub mod engine;
+pub mod lost_database;
 pub mod segment;
 
 pub use capsule::{
@@ -57,7 +58,7 @@ pub enum RecoveryError {
     )]
     NewerIndexElsewhere { sequence: u64 },
     #[error(
-        "The file list of the recovered account has not been restored yet. Publishing now would \
+        "The published file list of this account has not been restored here yet. Publishing now would \
          replace it, and its files could no longer be recovered with the words"
     )]
     RestorePending,

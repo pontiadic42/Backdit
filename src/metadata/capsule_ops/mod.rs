@@ -43,6 +43,8 @@ const MAX_UNFINISHED_SEGMENTS: usize = 4096;
 const ACKNOWLEDGED_SEQUENCE_KEY: &[u8] = b"rec:acknowledged_seq";
 /// When this installation was recovered from the words, while the index is not restored yet.
 const RESTORE_PENDING_SINCE_KEY: &[u8] = b"rec:restore_pending_since";
+/// The index to restore has at least this sequence, because this installation published it.
+const SEQUENCE_TO_RESTORE_KEY: &[u8] = b"rec:sequence_to_restore";
 
 impl MetadataDb {
     fn recovery_marker(&self, key: &[u8]) -> Result<Vec<u8>, MetadataError> {
@@ -115,9 +117,26 @@ impl MetadataDb {
         let raw = self.recovery_marker(RESTORE_PENDING_SINCE_KEY)?;
         let since = crate::common::bytes::read_array::<8>(&raw, 0).map(u64::from_be_bytes);
         Ok(match since {
-            Some(_) if self.load_local_recovery_state()?.published_root.is_some() => None,
+            Some(_) if self.is_recovery_index_known()? => None,
             since => since,
         })
+    }
+
+    pub(crate) fn set_recovery_sequence_to_restore(
+        &self,
+        sequence: u64,
+    ) -> Result<(), MetadataError> {
+        self.set_recovery_marker(SEQUENCE_TO_RESTORE_KEY, &sequence.to_be_bytes())
+    }
+
+    /// Whether nothing is left to restore. New backups alone do not mean that.
+    pub fn is_recovery_index_known(&self) -> Result<bool, MetadataError> {
+        let raw = self.recovery_marker(SEQUENCE_TO_RESTORE_KEY)?;
+        let wanted = crate::common::bytes::read_array::<8>(&raw, 0).map_or(0, u64::from_be_bytes);
+        Ok(self
+            .load_local_recovery_state()?
+            .published_root
+            .is_some_and(|root| root.sequence >= wanted))
     }
 
     pub(crate) fn acknowledged_recovery_sequence(&self) -> Result<u64, MetadataError> {
