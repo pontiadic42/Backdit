@@ -115,6 +115,10 @@ impl Sentinel {
             committed_placements.iter().map(|p| p.id).collect();
         let last_audited_snapshot: HashMap<PlacementId, u64> =
             if let Ok(mut map) = self.last_audited_placements.lock() {
+                // Empty right after a restart: continue the sweep where it stopped.
+                if map.is_empty() {
+                    *map = self.db.placement_audit_times().unwrap_or_default();
+                }
                 prune_last_audited_map(&mut map, &active_placement_ids);
                 map.clone()
             } else {
@@ -637,11 +641,18 @@ impl Sentinel {
             all_unreachable_placements.extend(item.unreachable_placements);
             all_audited_placements.extend(item.audited_placements);
         }
-        if !all_audited_placements.is_empty()
-            && let Ok(mut map) = self.last_audited_placements.lock()
-        {
-            for id in all_audited_placements {
-                map.insert(id, now);
+        if !all_audited_placements.is_empty() {
+            if let Err(err) = self.db.record_placement_audit_times(
+                &all_audited_placements,
+                &active_placement_ids,
+                now,
+            ) {
+                warn!(error = %err, "Failed saving the audit order");
+            }
+            if let Ok(mut map) = self.last_audited_placements.lock() {
+                for id in all_audited_placements {
+                    map.insert(id, now);
+                }
             }
         }
 
