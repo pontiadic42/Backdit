@@ -345,6 +345,18 @@ impl PlacementClientPool {
         self.client(peer, None, vec![]).await
     }
 
+    /// Like [`discover`](Self::discover), but also for hosts that recently refused a piece. They
+    /// still accept the root of the recovery index, which needs no storage credit.
+    pub(crate) async fn discover_for_recovery_root(
+        &self,
+        peer: PeerId,
+    ) -> Result<Arc<PlacementClient>, NetworkError> {
+        if self.is_bootstrap_only(&peer) {
+            return Err(NetworkError::PlacementRejected(RemoteError::BootstrapOnly));
+        }
+        self.client(peer, None, vec![]).await
+    }
+
     /// Previously persisted account bindings always override discovery.
     pub async fn pinned(
         &self,

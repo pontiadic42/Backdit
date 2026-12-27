@@ -1009,10 +1009,10 @@ async fn recovery_publish_filters_uneligible_peers_fails_over_past_24_and_report
     .unwrap();
     assert!(seq >= 1);
 
-    // With only 12 remaining healthy hosts (< 14), a delta publish must return InsufficientCreditOrHosts.
+    // With only 12 remaining healthy hosts (< 14), delta segments cannot be stored.
     db.update_file_name(&file_id, "capsule2.bin".into())
         .unwrap();
-    let err = publish_recovery_capsule_with_config(
+    let err = publish_recovery_capsule_internal(
         &owner,
         &db,
         &network,
@@ -1020,6 +1020,7 @@ async fn recovery_publish_filters_uneligible_peers_fails_over_past_24_and_report
         &all_peers[..30],
         seq,
         RecoveryPublishConfig::default(),
+        None,
     )
     .await
     .unwrap_err();

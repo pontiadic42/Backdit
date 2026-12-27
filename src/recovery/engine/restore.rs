@@ -1,8 +1,8 @@
 use super::*;
 use crate::recovery::capsule::{RecoveryCapsuleHeader, RecoveryCapsulePayload};
 use crate::recovery::segment::{
-    CapsuleHostDirEntry, CapsuleSegmentRef, RecoveryRootBody, SegmentPayload,
-    merge_segments_to_payload, unseal_root_capsule, unseal_segment,
+    CapsuleHostDirEntry, CapsuleSegmentRef, SegmentPayload, merge_segments_to_payload,
+    unseal_root_and_catalog, unseal_segment,
 };
 use discover::{
     DiscoveredRecoveryCapsule, poll_valid_capsule_replicas, summarize_discovered_replicas,
@@ -209,7 +209,7 @@ pub async fn restore_clean_machine(
     };
 
     let allow_degraded_hosts = options.allow_degraded_hosts;
-    let mut fetched_root: Option<(RecoveryCapsuleHeader, RecoveryRootBody)> = None;
+    let mut fetched_root = None;
     for (winner_session, winner_header) in candidate_replicas {
         let Ok(now) = current_time() else {
             continue;
@@ -240,7 +240,7 @@ pub async fn restore_clean_machine(
         let payload_owned = get_resp.payload.clone();
         let acct_owned = account.clone();
         let unseal_res = tokio::task::spawn_blocking(move || {
-            unseal_root_capsule(
+            unseal_root_and_catalog(
                 &hdr_owned,
                 &payload_owned,
                 &acct_owned,
@@ -265,7 +265,7 @@ pub async fn restore_clean_machine(
         break;
     }
 
-    let Some((winner_header, root_body)) = fetched_root else {
+    let Some((winner_header, (root_body, inline_catalog))) = fetched_root else {
         return Err(RecoveryError::CapsuleResolutionFailed);
     };
 
@@ -306,10 +306,13 @@ pub async fn restore_clean_machine(
         let (idx, seg_payload) = item?;
         ordered[idx] = Some(seg_payload);
     }
-    let ordered_segments: Vec<SegmentPayload> = ordered
+    let mut ordered_segments: Vec<SegmentPayload> = ordered
         .into_iter()
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| RecoveryError::InvalidBackup("Missing recovered segment slot".into()))?;
+    // Newer than the segments. Publish again soon, in case hosts have credit for segments now.
+    let publish_again = inline_catalog.is_some();
+    ordered_segments.extend(inline_catalog);
 
     let account_id = account.account_id();
     let (payload, ledgers) = tokio::task::spawn_blocking(move || {
@@ -332,8 +335,8 @@ pub async fn restore_clean_machine(
             Some(&root_body),
             Some(restored_capsule_hash),
         )?;
-        if let Err(err) = metadata.set_capsule_dirty(false) {
-            warn!(error = %err, "Failed clearing capsule dirty flag after hydration");
+        if let Err(err) = metadata.set_capsule_dirty(publish_again) {
+            warn!(error = %err, "Failed updating capsule dirty flag after hydration");
         }
         Ok::<_, RecoveryError>(())
     })?;
