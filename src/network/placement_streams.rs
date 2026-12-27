@@ -100,8 +100,9 @@ struct ReusableStream {
 }
 impl ReusableStream {
     fn reusable(&self) -> bool {
+        // The host closes the stream at MAX_LIFETIME, even in the middle of a piece.
         self.exchanges < MAX_EXCHANGES
-            && self.opened.elapsed() < MAX_LIFETIME
+            && self.opened.elapsed() < MAX_LIFETIME - EXCHANGE_TIMEOUT
             && self.last_used.elapsed() < IDLE_LIFETIME
     }
 }
@@ -324,7 +325,15 @@ impl PlacementStreams {
         let inbound_accounts = Arc::clone(&self.inbound_accounts);
         counters.inbound_streams.fetch_add(1, Ordering::Relaxed);
         self.jobs.push(Box::pin(async move {
-            let serve = serve(peer, stream, host, counters, inbound_accounts, remote_addr);
+            let serve = serve(
+                peer,
+                stream,
+                host,
+                counters,
+                inbound_accounts,
+                remote_addr,
+                PRE_AUTH_READ_TIMEOUT,
+            );
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {},
@@ -403,13 +412,35 @@ impl PlacementStreams {
     }
 }
 
-async fn serve(
+#[cfg(test)]
+pub(super) async fn serve_with_pre_auth_timeout<T>(
     peer: PeerId,
-    mut stream: Stream,
+    stream: T,
+    host: Arc<HostService>,
+    pre_auth_timeout: Duration,
+) where
+    T: futures::AsyncRead + futures::AsyncWrite + Unpin + Send,
+{
+    serve(
+        peer,
+        stream,
+        host,
+        Arc::default(),
+        Arc::default(),
+        None,
+        pre_auth_timeout,
+    )
+    .await;
+}
+
+async fn serve<T: futures::AsyncRead + futures::AsyncWrite + Unpin + Send>(
+    peer: PeerId,
+    mut stream: T,
     host: Arc<HostService>,
     counters: Arc<Counters>,
     inbound_accounts: Arc<InboundAccountLimiter>,
     remote_addr: Option<Multiaddr>,
+    pre_auth_timeout: Duration,
 ) {
     let mut codec = PlacementCodec::with_admission(host.admission())
         .with_cpu(host.cpu())
@@ -418,13 +449,26 @@ async fn serve(
     let mut account_guard: Option<AccountStreamGuard> = None;
     for exchange_idx in 0..MAX_EXCHANGES {
         let exchange_budget = if exchange_idx == 0 {
-            PRE_AUTH_READ_TIMEOUT
+            pre_auth_timeout
         } else {
             EXCHANGE_TIMEOUT
         };
-        let deadline = lifetime.min(tokio::time::Instant::now() + exchange_budget);
+        let started = tokio::time::Instant::now();
+        let mut deadline = lifetime.min(started + exchange_budget);
+        let Ok(Ok(head)) =
+            tokio::time::timeout_at(deadline, codec.read_request_head(&mut stream, Some(peer)))
+                .await
+        else {
+            break;
+        };
+        if head.has_session() {
+            // A known owner gets the full time for its piece on a new stream too.
+            deadline = lifetime.min(started + EXCHANGE_TIMEOUT);
+        }
         let operation = async {
-            let request = codec.read_stream_request(&mut stream, peer).await?;
+            let request = codec
+                .read_request_body(&mut stream, Some(peer), head)
+                .await?;
             if account_guard.is_none() {
                 let account = request.control.auth.certificate.account_id;
                 let Some(guard) = inbound_accounts.try_acquire(account) else {

@@ -254,6 +254,93 @@ fn scan(root: &std::path::Path, marker: &[u8]) {
     }
 }
 
+/// Delivers `input`, but stops for `pause` once `pause_at` bytes were read.
+struct SlowStream {
+    input: Vec<u8>,
+    read: usize,
+    pause_at: usize,
+    pause: std::pin::Pin<Box<tokio::time::Sleep>>,
+    output: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+impl futures::AsyncRead for SlowStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut [u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let mut end = self.input.len();
+        if self.read < self.pause_at {
+            end = self.pause_at;
+        } else if self.pause.as_mut().poll(cx).is_pending() {
+            return std::task::Poll::Pending;
+        }
+        let n = buf.len().min(end - self.read);
+        buf[..n].copy_from_slice(&self.input[self.read..self.read + n]);
+        self.read += n;
+        std::task::Poll::Ready(Ok(n))
+    }
+}
+impl futures::AsyncWrite for SlowStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        self.output.lock().unwrap().extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn poll_close(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn slow_piece_on_a_new_stream_outlasts_the_limit_for_unauthenticated_peers() {
+    let f = Fixture::new().await;
+    let token = session(&f.service, &f.owner).await;
+    // Pausing inside the piece is a slow link. Pausing inside the header is not yet a known owner.
+    for (paused_in_piece, answered) in [(true, true), (false, false)] {
+        let id = crate::metadata::PlacementId::random();
+        let request = store_request(&f.service, &f.owner, token, id, &[7; 4096]);
+        let mut input = Cursor::new(Vec::new());
+        PlacementCodec::default()
+            .write_stream_request(&mut input, request)
+            .await
+            .unwrap();
+        let input = input.into_inner();
+        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+        crate::network::placement_streams::serve_with_pre_auth_timeout(
+            f.owner.device_keypair().public().to_peer_id(),
+            SlowStream {
+                pause_at: if paused_in_piece {
+                    input.len() - 1
+                } else {
+                    100
+                },
+                input,
+                read: 0,
+                pause: Box::pin(tokio::time::sleep(Duration::from_secs(3))),
+                output: output.clone(),
+            },
+            f.service.clone(),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(!output.lock().unwrap().is_empty(), answered);
+        let object = f.service.objects.get_sealed(id).await.unwrap();
+        assert_eq!(object.is_some(), answered);
+    }
+}
+
 #[tokio::test]
 async fn durable_host_store_get_audit_delete_and_retry_use_owner_bound_receipts() {
     let f = Fixture::new().await;
