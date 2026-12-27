@@ -8,6 +8,8 @@ pub(super) fn is_peer_failover_error(error: &ControllerError) -> bool {
             crate::network::NetworkError::PlacementRejected(
                 crate::network::protocol::RemoteError::InsufficientCredit
                     | crate::network::protocol::RemoteError::BootstrapOnly
+                    | crate::network::protocol::RemoteError::QuotaExceeded
+                    | crate::network::protocol::RemoteError::DiskFull
             ) | crate::network::NetworkError::Protocol(_)
                 | crate::network::NetworkError::PeerUnreachable(_)
         )

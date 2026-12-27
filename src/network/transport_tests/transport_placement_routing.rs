@@ -1,6 +1,69 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_moves_on_when_a_host_has_no_space_left() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let mut hosts = Vec::new();
+        for entropy in 160..163 {
+            hosts.push(Disk::new(entropy).launch(false).await);
+        }
+        let mut owner = private_owner_disk(163, &hosts[0]);
+        let mut config = owner.config.active();
+        config.network.friends = hosts.iter().map(|h| h.peer().to_string()).collect();
+        owner.config =
+            Arc::new(RuntimeConfig::new(config, &owner.temp.path().join("config.toml")).unwrap());
+        let owner = owner.launch(false).await;
+        for host in &hosts {
+            owner_pool(&owner, host)
+                .await
+                .discover(host.peer())
+                .await
+                .unwrap();
+        }
+        let full = &hosts[0];
+        full.objects
+            .set_before_publish(|_| Err(std::io::ErrorKind::StorageFull.into()));
+        let controller = file_controller(&owner).await;
+        let input = owner.disk.temp.path().join("full-host.bin");
+        tokio::fs::write(&input, b"FULL_HOST_".repeat(300))
+            .await
+            .unwrap();
+
+        let file = controller.upload_file(input).await.unwrap();
+
+        let version = owner
+            .db
+            .get_backup_intent(file)
+            .unwrap()
+            .unwrap()
+            .file_version_id;
+        let committed = owner
+            .db
+            .placements_for_chunk(file, version, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|(_, row)| row.state == crate::metadata::PlacementState::Committed)
+            .count();
+        assert_eq!(committed, 14);
+        assert!(
+            controller
+                .placement_clients()
+                .quota_exceeded_peers()
+                .contains(&full.peer()),
+            "later uploads must skip the full host for a while"
+        );
+
+        drop(controller);
+        owner.stop().await;
+        for host in hosts {
+            host.stop().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_owner_unrestorable_receipt_remains_pending_until_authorized_cleanup() {
     use crate::{
         controller::placements::OwnerTransfers,
