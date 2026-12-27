@@ -197,6 +197,57 @@ async fn production_file_same_account_devices_cannot_satisfy_public_host_diversi
     .unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_independent_upload_relaxes_when_too_few_hosts_are_eligible() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let host = Disk::new(153).launch(true).await;
+        let owner = Disk::new(154).launch(true).await;
+        owner_pool(&owner, &host)
+            .await
+            .discover(host.peer())
+            .await
+            .unwrap();
+        let allow_degraded = |allowed: bool| {
+            owner
+                .disk
+                .config
+                .update(|config| {
+                    config.network.allow_degraded_open_mesh = allowed;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        let controller = file_controller(&owner).await;
+        let input = owner.disk.temp.path().join("relaxed.bin");
+        std::fs::write(&input, b"one eligible host").unwrap();
+
+        // The strict setting starts an IndependentHosts upload without needing 14 live peers.
+        allow_degraded(false);
+        assert!(controller.upload_file(input).await.is_err());
+        let transfer = controller.list_resumable_uploads().unwrap().remove(0);
+        let file = transfer.file_id.unwrap();
+        let policy = || owner.db.get_backup_intent(file).unwrap().unwrap().policy;
+        assert!(controller.resume_upload(transfer.id).await.is_err());
+        assert_eq!(policy(), crate::metadata::BackupPolicy::IndependentHosts);
+
+        allow_degraded(true);
+        assert_eq!(controller.resume_upload(transfer.id).await.unwrap(), file);
+        assert_eq!(policy(), crate::metadata::BackupPolicy::DegradedAlpha);
+        assert_eq!(host.objects.usage().await.unwrap().object_count, 14);
+        let output = owner.disk.temp.path().join("relaxed.restored");
+        controller
+            .download_file(file, output.clone())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(output).unwrap(), b"one eligible host");
+        drop(controller);
+        owner.stop().await;
+        host.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn production_owner_journal_verifies_source_before_commit_and_authorized_delete() {
     use crate::{
