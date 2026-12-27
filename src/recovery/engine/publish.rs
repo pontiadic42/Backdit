@@ -501,6 +501,10 @@ pub(super) async fn publish_recovery_capsule_internal(
     if target_hosts.is_empty() {
         return Err(RecoveryError::NoBackupFound);
     }
+    let missing_parts = run_db_blocking(|| metadata.missing_recovery_parts())?;
+    if missing_parts > 0 {
+        return Err(RecoveryError::PartialCatalog(missing_parts));
+    }
 
     let owned_pool;
     let pool = match clients {
