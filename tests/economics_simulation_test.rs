@@ -776,7 +776,7 @@ fn test_v013_alpha_schema_mismatch_fails_fast() {
     match err {
         MetadataError::UnsupportedSchema(msg) => {
             assert!(
-                msg.contains("Alpha database schema changed in v0.1.19"),
+                msg.contains("written by an older Backdit") && msg.contains("Keep the file"),
                 "unexpected message: {msg}"
             );
         }

@@ -109,6 +109,10 @@ fn wipe_data_dir(dir: &Path) {
         }
     }
     remove_if_empty(&backups);
+    // Copies kept by a database upgrade hold the same private data as the database.
+    for backup in backdit::metadata::schema_backup_paths(&dir.join("metadata.redb")) {
+        remove_file(&backup);
+    }
     wipe_entries(dir, DATA_FILES);
 }
 
