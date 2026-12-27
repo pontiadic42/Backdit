@@ -1,6 +1,78 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_restore_accepts_every_file_name_that_was_backed_up() {
+    use tower::ServiceExt;
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let host = Disk::new(153).launch(true).await;
+        let owner = private_owner_disk(154, &host).launch(true).await;
+        owner_pool(&owner, &host)
+            .await
+            .discover(host.peer())
+            .await
+            .unwrap();
+        let controller = file_controller(&owner).await;
+        let (app, token) = file_api(&owner, controller.clone());
+        let source = owner.disk.temp.path().join("source.bin");
+        std::fs::write(&source, b"kept").unwrap();
+        let mut builder = crate::controller::packs::PackBuilder::new(&controller)
+            .await
+            .unwrap();
+        for name in ["Scan 12:30.pdf".to_string(), "n".repeat(255)] {
+            builder.append_path(&source, name).await.unwrap();
+        }
+        let (mut pack, record) = builder.seal(&controller).await.unwrap();
+        let ids = record.member_ids.clone();
+        pack.hand_off();
+        controller
+            .upload_pack_file(pack.path().to_path_buf(), record)
+            .await
+            .unwrap();
+        let _ = pack.settle().await;
+
+        let out = tempfile::tempdir().unwrap();
+        for id in ids {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/v1/files/{id}/download-local"))
+                        .header("Authorization", format!("Bearer {}", token.as_str()))
+                        .header("Content-Type", "application/json")
+                        .body(axum::body::Body::from(
+                            serde_json::json!({ "dest_dir": out.path() }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+            let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let restored = std::path::PathBuf::from(body["destination_path"].as_str().unwrap());
+            tokio::time::timeout(Duration::from_secs(20), async {
+                // An empty file may hold the name for a moment.
+                while !std::fs::read(&restored).is_ok_and(|bytes| !bytes.is_empty()) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the file is restored");
+            assert_eq!(std::fs::read(restored).unwrap(), b"kept");
+        }
+        drop(app);
+        drop(controller);
+        owner.stop().await;
+        host.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_batch_pack_restores_members_after_restart_and_preserves_shared_objects_on_delete()
  {
     use tower::ServiceExt;

@@ -37,6 +37,33 @@ fn validate_single_filename(raw: &str) -> Result<String, ApiError> {
     }
 }
 
+/// Name to restore a backed-up file under when the caller did not pick one.
+///
+/// Files can come from another system, so characters this one refuses are replaced: a backup
+/// must stay restorable whatever its name is.
+fn restorable_filename(stored: &str, windows: bool) -> String {
+    let mut name: String = stored
+        .chars()
+        .map(|c| match c {
+            '/' | '\0' => '_',
+            '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*' | '\u{1}'..='\u{1f}' if windows => '_',
+            c => c,
+        })
+        .collect();
+    if windows {
+        // Windows drops trailing dots and spaces, so the file could not be opened again.
+        let kept = name.trim_end_matches(['.', ' ']).len();
+        name.replace_range(kept.., &"_".repeat(name.len() - kept));
+        if is_windows_reserved_device_name(&name) {
+            name.insert(0, '_');
+        }
+    }
+    match name.as_str() {
+        "" | "." | ".." => "unnamed".to_string(),
+        _ => name,
+    }
+}
+
 fn validate_no_parent_traversal(path: &std::path::Path) -> Result<(), ApiError> {
     if path
         .components()
@@ -459,8 +486,10 @@ pub async fn download_local(
         return Err(ApiError::new(StatusCode::NOT_FOUND, "File not found"));
     }
 
-    let safe_filename =
-        validate_single_filename(payload.filename.as_deref().unwrap_or(&manifest.name))?;
+    let safe_filename = match payload.filename.as_deref() {
+        Some(name) => validate_single_filename(name)?,
+        None => restorable_filename(&manifest.name, cfg!(windows)),
+    };
     let overwrite = payload.overwrite;
 
     let dest_path = state
@@ -638,6 +667,27 @@ mod tests {
                 good,
                 "expected filename to be accepted: {good:?}"
             );
+        }
+    }
+
+    #[test]
+    fn stored_names_from_other_systems_stay_restorable() {
+        for (stored, on_windows) in [
+            ("Scan 12:30.pdf", "Scan 12_30.pdf"),
+            (r#"a\b<c>|"d"?*.txt"#, "a_b_c___d___.txt"),
+            ("draft...", "draft___"),
+            ("notes ", "notes_"),
+            ("aux.c", "_aux.c"),
+            ("report.txt", "report.txt"),
+        ] {
+            assert_eq!(restorable_filename(stored, false), stored);
+            assert_eq!(restorable_filename(stored, true), on_windows);
+            assert!(validate_single_filename(on_windows).is_ok());
+        }
+        for windows in [false, true] {
+            assert_eq!(restorable_filename("../x", windows), ".._x");
+            assert_eq!(restorable_filename("..", false), "unnamed");
+            assert_eq!(restorable_filename("", windows), "unnamed");
         }
     }
 

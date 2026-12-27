@@ -292,6 +292,14 @@ pub fn rename_resilient(from: &Path, to: &Path) -> io::Result<()> {
     retry_fs_sharing_violation(|| std::fs::rename(from, to))
 }
 
+/// Unique name for a file next to `dest`. A long name is shortened, because the longest name a
+/// file system accepts leaves no room for a suffix.
+pub fn sibling_temp_name(dest: &Path, tag: &str) -> String {
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let short: String = name.chars().take(50).collect();
+    format!("{short}.{tag}.{}", Uuid::new_v4())
+}
+
 /// Persist an already-written temp file into `dest` via rename.
 ///
 /// Intended for streaming workflows where content is written incrementally to a
@@ -299,19 +307,19 @@ pub fn rename_resilient(from: &Path, to: &Path) -> io::Result<()> {
 ///
 /// Notes:
 /// - Caller should ensure the temp file has been flushed + fsynced and closed.
-/// - On Unix, `rename` replaces the destination atomically.
-/// - On Windows, we implement a best-effort replace using a backup rename.
+/// - `rename` replaces the destination atomically.
+/// - If Windows refuses that, for example for a read-only destination, we fall back to a
+///   best-effort replace using a backup rename.
 pub fn persist_temp_file(tmp: &Path, dest: &Path) -> io::Result<()> {
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
 
     #[cfg(windows)]
     {
-        if dest.exists() {
-            let backup = parent.join(format!(
-                "{}.bak-{}",
-                dest.file_name().unwrap_or_default().to_string_lossy(),
-                Uuid::new_v4()
-            ));
+        let Err(error) = rename_resilient(tmp, dest) else {
+            return Ok(());
+        };
+        if dest.is_file() {
+            let backup = parent.join(sibling_temp_name(dest, "bak"));
 
             // Move existing destination out of the way.
             rename_resilient(dest, &backup)?;
@@ -326,12 +334,10 @@ pub fn persist_temp_file(tmp: &Path, dest: &Path) -> io::Result<()> {
                     return Err(e);
                 }
             }
+            Ok(())
         } else {
-            // Destination doesn't exist.
-            rename_resilient(tmp, dest)?;
+            Err(error)
         }
-
-        Ok(())
     }
 
     #[cfg(not(windows))]
@@ -389,6 +395,29 @@ mod tests {
         let dest = dir.path().join("out.bin");
         std::fs::write(&dest, b"old").unwrap();
         std::fs::write(&tmp, b"new").unwrap();
+        persist_temp_file(&tmp, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+    }
+
+    #[test]
+    fn sibling_temp_names_fit_next_to_the_longest_names() {
+        for name in ["a".repeat(255), "界".repeat(85), "short.txt".into()] {
+            let temp = sibling_temp_name(Path::new(&name), "partial");
+            assert!(temp.len() <= 255, "{temp}");
+            assert_ne!(temp, sibling_temp_name(Path::new(&name), "partial"));
+        }
+    }
+
+    #[test]
+    fn persist_temp_file_replaces_a_read_only_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("out.partial");
+        let dest = dir.path().join("out.bin");
+        std::fs::write(&dest, b"old").unwrap();
+        std::fs::write(&tmp, b"new").unwrap();
+        let mut permissions = std::fs::metadata(&dest).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&dest, permissions).unwrap();
         persist_temp_file(&tmp, &dest).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"new");
     }
