@@ -31,6 +31,7 @@ pub(super) const RECOVERY_DIRTY_PREFIX: &[u8] = b"rec:dirty:";
 pub(super) const RECOVERY_DIRTY_END: &[u8] = b"rec:dirty;";
 pub(super) const RECOVERY_DIRTY_GEN_KEY: &[u8] = b"rec:dirty_gen";
 pub(super) const RECOVERY_STATE_KEY: &[u8] = b"rec:state";
+pub(super) const RECOVERY_HELD_PIECES_KEY: &[u8] = b"rec:held_pieces";
 pub(super) const RECOVERY_STATE_MAGIC: &[u8; 8] = b"BKDTRST1";
 
 /// Granular entity key tracked in `TABLE_STORAGE_METRICS` (`rec:dirty:*`) for Delta capsules.
@@ -144,6 +145,24 @@ pub struct LocalRecoveryState {
     pub last_published_capsule_hash: Option<[u8; 32]>,
 }
 
+/// Segment shards that a host's copy of a `RecoveryRootCapsule` may still need, beyond those in
+/// `LocalRecoveryState::published_root`. They must not be deleted yet.
+///
+/// Stored under its own key so that the format of `LocalRecoveryState` stays the same.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldRecoveryPieces {
+    /// Shards of the last root that enough hosts confirmed.
+    pub settled: HashSet<PlacementId>,
+    /// Shards of roots that were sent but never confirmed. Hosts may have saved them.
+    pub in_doubt: HashSet<PlacementId>,
+}
+
+impl HeldRecoveryPieces {
+    pub fn contains(&self, id: &PlacementId) -> bool {
+        self.settled.contains(id) || self.in_doubt.contains(id)
+    }
+}
+
 pub(super) fn encode_local_recovery_state(
     state: &LocalRecoveryState,
 ) -> Result<Vec<u8>, MetadataError> {
@@ -247,6 +266,42 @@ pub(crate) fn read_local_recovery_state_in_table(
 }
 
 impl MetadataDb {
+    /// Loads the recovery shards that must be kept. `None` means that the published root
+    /// reached enough hosts and no other root needs its shards.
+    pub fn held_recovery_pieces(&self) -> Result<Option<HeldRecoveryPieces>, MetadataError> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(TABLE_STORAGE_METRICS)?;
+        let Some(val) = table.get(RECOVERY_HELD_PIECES_KEY)? else {
+            return Ok(None);
+        };
+        postcard::from_bytes(val.value())
+            .map(Some)
+            .map_err(|e| MetadataError::InvalidRecord(e.to_string()))
+    }
+
+    /// Durably saves the recovery shards that must be kept, or clears them with `None`.
+    pub fn set_held_recovery_pieces(
+        &self,
+        held: Option<&HeldRecoveryPieces>,
+    ) -> Result<(), MetadataError> {
+        let txn = self.begin_write_critical()?;
+        {
+            let mut table = txn.open_table(TABLE_STORAGE_METRICS)?;
+            match held {
+                Some(held) => {
+                    let raw = postcard::to_allocvec(held)
+                        .map_err(|e| MetadataError::SerializationError(e.to_string()))?;
+                    table.insert(RECOVERY_HELD_PIECES_KEY, raw.as_slice())?;
+                }
+                None => {
+                    table.remove(RECOVERY_HELD_PIECES_KEY)?;
+                }
+            }
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
     /// Atomically persists updated `LocalRecoveryState`, reconciles Phase D segment shard bytes
     /// into `TABLE_BILATERAL_LEDGER` (`bytes_stored_by_peer`) and `SummaryCounters`, persists
     /// partner route hints, and clears `rec:dirty:*` entries `<= clear_dirty_up_to_gen`.
