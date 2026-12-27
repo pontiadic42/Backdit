@@ -25,7 +25,7 @@ mod tests;
 
 // Re-export public items for backward compatibility
 pub use auth::{ApiToken, IssuedLaunchCode, LaunchCodeStore};
-pub use file_handlers::resume_folder_backups;
+pub use file_handlers::{interrupted_folder_backups, resume_folder_backups};
 pub use init_server::InitApi;
 pub use misc_handlers::sample_telemetry_gauge;
 pub use server::{
