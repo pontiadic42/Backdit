@@ -176,7 +176,7 @@ fn run_checkpoint(data_dir: Option<PathBuf>, json_output: bool) -> Result<()> {
     let custom_data_dir = data_dir.is_some();
     let resolved_data_dir = match data_dir {
         Some(p) => p,
-        None => paths::try_data_dir().context("Failed to determine data directory")?,
+        None => configured_data_dir(BackditConfig::load())?,
     };
 
     // If using the default data dir and the daemon is running, delegate to GET /api/v1/recovery/checkpoint
@@ -314,10 +314,25 @@ fn fetch_checkpoint_from_running_daemon(
     })
 }
 
+/// The folder this node keeps its database in. The default folder is only right when there is no
+/// configuration: it may be empty or hold the database of an earlier setup.
+fn configured_data_dir(
+    config: std::result::Result<BackditConfig, backdit::config::ConfigError>,
+) -> Result<PathBuf> {
+    match config {
+        Ok(config) => Ok(config.storage.data_dir),
+        Err(backdit::config::ConfigError::NotFound { .. }) => {
+            paths::try_data_dir().context("Failed to determine data directory")
+        }
+        Err(error) => Err(error)
+            .context("Failed to read the data directory from config.toml; pass --data-dir"),
+    }
+}
+
 fn run_export(output: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<()> {
     let resolved_data_dir = match data_dir {
         Some(p) => p,
-        None => paths::try_data_dir().context("Failed to determine data directory")?,
+        None => configured_data_dir(BackditConfig::load())?,
     };
 
     let identity_path =
@@ -362,7 +377,9 @@ fn run_export(output: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<()> 
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&out_path, &encoded).context("Failed to write recovery capsule file")?;
+    // Replaces an older export only once the new one is complete.
+    backdit::common::fs::atomic_write(&out_path, &encoded, None)
+        .context("Failed to write recovery capsule file")?;
 
     tracing::info!(
         sequence = sequence,
@@ -766,6 +783,18 @@ fn replace_database(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_and_checkpoint_use_the_configured_data_dir() {
+        let mut config = BackditConfig::default();
+        config.storage.data_dir = "/mnt/disk/backdit".into();
+        assert_eq!(
+            configured_data_dir(Ok(config)).unwrap(),
+            PathBuf::from("/mnt/disk/backdit")
+        );
+        // A broken configuration must not fall back to another folder.
+        assert!(configured_data_dir(Err(backdit::config::ConfigError::MissingSchema)).is_err());
+    }
 
     #[test]
     fn recovery_peers_are_dialed_as_bootnodes_and_never_written_to_friends() {
