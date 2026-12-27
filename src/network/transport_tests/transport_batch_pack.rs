@@ -247,6 +247,28 @@ async fn production_batch_pack_restores_members_after_restart_and_preserves_shar
                 .unwrap();
             transaction.commit().unwrap();
         }
+        // An upload interrupted by a crash leaves an unused row for a piece it then stored
+        // elsewhere. That must not keep the last file from being deleted.
+        let mut unused = owner
+            .db
+            .placements_for_chunk(pack.id, pack.pack_version, 0)
+            .unwrap()
+            .remove(0)
+            .1;
+        unused.id = crate::metadata::PlacementId::random();
+        unused.state = crate::metadata::PlacementState::Pending;
+        unused.receipt = None;
+        let journal = crate::metadata::JournalEntry {
+            id: uuid::Uuid::new_v4(),
+            owner_account_id: unused.owner_account_id,
+            kind: crate::metadata::JournalKind::Upload,
+            state: crate::metadata::JournalState::Prepared,
+            revision: 0,
+            created_at: unused.created_at,
+            updated_at: unused.updated_at,
+            placements: vec![unused.id],
+        };
+        owner.db.begin_journal(&journal, &[unused]).unwrap();
         controller.delete_file_from_network(ids[2]).await.unwrap();
         controller.delete_file_from_network(ids[2]).await.unwrap();
         assert_eq!(host.objects.usage().await.unwrap().object_count, 0);

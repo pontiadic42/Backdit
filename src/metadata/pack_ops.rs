@@ -326,16 +326,21 @@ impl MetadataDb {
         let mut deleted = [false; crate::config::TOTAL_SHARDS];
         for (_, row) in self.placements_for_chunk(record.id, record.pack_version, 0)? {
             let shard = row.shard_index as usize;
-            if !matches!(
-                row.state,
-                PlacementState::DeletePending | PlacementState::Deleted
-            ) || row.owner_account_id != owner
+            // Rows that never became a piece, or were replaced by a repair, do not hold up the
+            // deletion. Only a piece still in use does.
+            if row.state == PlacementState::Committed
+                || row.owner_account_id != owner
                 || shard >= deleted.len()
                 || row.source_hash == [0u8; 32]
             {
                 return Err(invalid());
             }
-            if row.receipt.is_some() {
+            if row.receipt.is_some()
+                && matches!(
+                    row.state,
+                    PlacementState::DeletePending | PlacementState::Deleted
+                )
+            {
                 deleted[shard] = true;
             }
         }
