@@ -372,7 +372,9 @@ impl MetadataDb {
             for row in table.iter()? {
                 let (_, val) = row?;
                 let pack: crate::packs::PackRecord = deserialize(val.value())?;
-                packs.push(pack);
+                if pack.is_recoverable() {
+                    packs.push(pack);
+                }
             }
         }
 
@@ -485,10 +487,13 @@ impl MetadataDb {
                     }
                 }
                 DirtyRecoveryKey::Pack(id) => {
-                    if let Some(val) = packs_table.get(id.as_bytes().as_slice())? {
-                        delta.packs.push(deserialize(val.value())?);
-                    } else {
-                        delta.deleted_packs.push(id);
+                    let pack = packs_table
+                        .get(id.as_bytes().as_slice())?
+                        .map(|val| deserialize::<crate::packs::PackRecord>(val.value()))
+                        .transpose()?;
+                    match pack.filter(|pack| pack.is_recoverable()) {
+                        Some(pack) => delta.packs.push(pack),
+                        None => delta.deleted_packs.push(id),
                     }
                 }
                 DirtyRecoveryKey::Placement(id) => {
