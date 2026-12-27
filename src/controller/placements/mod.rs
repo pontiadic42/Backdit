@@ -18,11 +18,12 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub(crate) mod operations;
+mod pacing;
 
 #[cfg(test)]
 pub(super) type ReceiptHook = Box<dyn FnOnce() + Send>;
 
-pub(super) type RetrievalStarted = Box<dyn FnOnce(std::time::Instant) + Send>;
+pub(super) type RetrievalStarted = Box<dyn Fn(Option<std::time::Instant>) + Send + Sync>;
 
 pub(crate) type RetrievalGuards = (
     tokio::sync::OwnedSemaphorePermit,
@@ -47,6 +48,8 @@ pub struct OwnerTransfers {
     pub(super) clients: Arc<PlacementClientPool>,
     pub(super) workers: WorkerSet,
     pub(super) operations: Arc<tokio::sync::Semaphore>,
+    uploads: Arc<pacing::LinkPacer>,
+    downloads: Arc<pacing::LinkPacer>,
     pub(super) retrieval_quality: Arc<std::sync::Mutex<RetrievalQuality<HostEndpoint>>>,
     pub(super) bandwidth: Option<Arc<crate::bandwidth::BandwidthManager>>,
     pub(super) config: Option<Arc<crate::runtime_config::RuntimeConfig>>,
@@ -111,6 +114,8 @@ impl OwnerTransfers {
             clients,
             workers,
             operations: Arc::new(tokio::sync::Semaphore::new(8)),
+            uploads: Arc::default(),
+            downloads: Arc::default(),
             retrieval_quality: Arc::default(),
             bandwidth: None,
             config: None,
@@ -346,15 +351,18 @@ impl OwnerTransfers {
                     ));
                 }
             }
-            let receipt = match client
+            operations::connect(&client).await?;
+            let turn = self.uploads.turn(source.len() as u64).await;
+            let stored = client
                 .store_owned_with_progress(
                     placement.id,
                     source.clone(),
                     placement.source_hash,
                     on_progress,
                 )
-                .await
-            {
+                .await;
+            turn.finish(stored.is_ok());
+            let receipt = match stored {
                 Ok(receipt) => receipt,
                 Err(err) => {
                     if matches!(
@@ -435,7 +443,10 @@ impl OwnerTransfers {
                 .acquire()
                 .await
                 .map_err(|_| crate::network::NetworkError::ResourceUnavailable)?;
-            if let Err(err) = client.get_verified(receipt, placement.source_hash).await {
+            let turn = self.downloads.turn(receipt.sealed_size).await;
+            let verified = client.get_verified(receipt, placement.source_hash).await;
+            turn.finish(verified.is_ok());
+            if let Err(err) = verified {
                 if matches!(err, crate::network::NetworkError::CorruptedPlacement) {
                     let now = crate::common::time::unix_timestamp().unwrap_or(0);
                     let _ = self.db.record_outbound_audit(
@@ -521,7 +532,7 @@ impl OwnerTransfers {
         &self,
         id: PlacementId,
         lease: Arc<tokio::sync::OwnedSemaphorePermit>,
-        started: impl FnOnce(std::time::Instant) + Send + 'static,
+        started: impl Fn(Option<std::time::Instant>) + Send + Sync + 'static,
     ) -> Result<(LockedBuffer, RetrievalGuards), ControllerError> {
         self.retrieve_verified_retained(id, false, true, lease, Some(Box::new(started)))
             .await
