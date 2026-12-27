@@ -140,6 +140,8 @@ async fn run_owned_node_with_tray(
         )
         .with_bandwidth(bandwidth_manager.clone()),
     );
+    // Before the API can start new ones.
+    let interrupted_folders = backdit::api::interrupted_folder_backups(&controller);
 
     let api = Arc::new(ApiState {
         db: db.clone(),
@@ -228,7 +230,7 @@ async fn run_owned_node_with_tray(
         let stop = cancel.clone();
         tasks.spawn(async move {
             if ready_after(&stop, Duration::from_secs(5)).await {
-                backdit::api::resume_folder_backups(&controller, &stop).await;
+                backdit::api::resume_folder_backups(&controller, interrupted_folders, &stop).await;
             }
         });
     }
