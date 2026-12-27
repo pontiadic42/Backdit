@@ -481,6 +481,16 @@ impl PeerStats {
         self.is_currently_unreachable = !reachable;
     }
 
+    /// True if an audit failed to reach this peer within the last day.
+    ///
+    /// Only a passed audit clears `is_currently_unreachable`, and only peers that hold our pieces
+    /// are audited. Once the pieces have moved elsewhere the flag would stay set for good, so it
+    /// expires. Peers that still hold pieces are audited at least twice a day.
+    pub fn was_recently_unreachable(&self, now: u64) -> bool {
+        self.is_currently_unreachable
+            && now.saturating_sub(self.last_audit_timestamp) < 2 * AUDIT_INTERVAL_TENURED_SECS
+    }
+
     /// Rolling audit availability in `[0.0, 1.0]` over up to the last 30 audit attempts.
     /// Returns `1.0` when no audit attempts have been recorded yet.
     pub fn rolling_availability(&self) -> f64 {
