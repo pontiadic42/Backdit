@@ -195,6 +195,8 @@ async fn run_owned_node_with_tray(
         shutdown_token: Some(cancel.clone()),
         summary_cache: Arc::default(),
     });
+    // Before the API can start new ones.
+    let interrupted_folders = backdit::api::interrupted_folder_backups(&controller);
     {
         let metrics_api = api.clone();
         let stop = cancel.clone();
@@ -265,6 +267,16 @@ async fn run_owned_node_with_tray(
     let gc = GarbageCollector::new(db.clone(), hosted_store.clone());
     let gc_cancel = cancel.clone();
     tasks.spawn(gc.run_with_cancellation(gc_cancel));
+
+    {
+        let controller = controller.clone();
+        let stop = cancel.clone();
+        tasks.spawn(async move {
+            if ready_after(&stop, Duration::from_secs(5)).await {
+                backdit::api::resume_folder_backups(&controller, interrupted_folders, &stop).await;
+            }
+        });
+    }
 
     let sentinel = Sentinel::new(db.clone(), handle.clone(), runtime_config.clone())
         .with_identity_bundle(bundle.clone())

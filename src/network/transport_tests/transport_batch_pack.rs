@@ -251,6 +251,160 @@ async fn production_batch_pack_member_limit_splits_without_per_file_objects() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_local_folder_backup_continues_after_a_restart() {
+    use tower::ServiceExt;
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let host = Disk::new(183).launch(true).await;
+        let owner = private_owner_disk(184, &host).launch(true).await;
+        owner_pool(&owner, &host)
+            .await
+            .discover(host.peer())
+            .await
+            .unwrap();
+        let controller = file_controller(&owner).await;
+        let (app, token) = file_api(&owner, controller.clone());
+        let count = crate::packs::MAX_PACK_MEMBERS + 5;
+        let folder = tempfile::tempdir().unwrap();
+        for index in 0..count {
+            let name = format!("file-{index:03}.txt");
+            std::fs::write(folder.path().join(&name), &name).unwrap();
+        }
+
+        // Stop while the first of two packs is being stored.
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        host.host.test_after_publication(move || {
+            let _ = ready.send(());
+            let _ = held.recv();
+            Ok(())
+        });
+        let body = serde_json::json!({ "path": folder.path().to_string_lossy() });
+        let response = app
+            .clone()
+            .oneshot(post_auth_request(
+                &token,
+                "/api/v1/files/upload-local",
+                axum::body::Body::from(body.to_string()),
+                "application/json",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+        started.await.unwrap();
+        owner.cancel.cancel();
+        release.send(()).unwrap();
+        drop(app);
+        drop(controller);
+        let disk = owner.stop().await;
+
+        let owner = disk.launch(true).await;
+        owner_pool(&owner, &host)
+            .await
+            .discover(host.peer())
+            .await
+            .unwrap();
+        let controller = file_controller(&owner).await;
+        for transfer in controller.list_resumable_uploads().unwrap() {
+            controller.resume_upload(transfer.id).await.unwrap();
+        }
+        let stop = tokio_util::sync::CancellationToken::new();
+        let jobs = crate::api::interrupted_folder_backups(&controller);
+        assert_eq!(jobs.len(), 1);
+        crate::api::resume_folder_backups(&controller, jobs, &stop).await;
+
+        let mut stored: Vec<_> = owner.db.list_files().unwrap();
+        stored.sort_by(|a, b| a.name.cmp(&b.name));
+        let names: Vec<_> = stored.iter().map(|file| file.name.clone()).collect();
+        let expected: Vec<_> = (0..count).map(|i| format!("file-{i:03}.txt")).collect();
+        assert!(
+            names == expected,
+            "every file must be stored exactly once: {} of {count}",
+            names.len()
+        );
+        let last = stored.last().unwrap();
+        let output = owner.disk.temp.path().join("last.txt");
+        controller
+            .download_file(last.id, output.clone())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(output).unwrap(), last.name);
+        // Nothing is left to continue the next time.
+        let jobs = owner.disk.config.active().storage.data_dir;
+        assert_eq!(
+            std::fs::read_dir(jobs.join("folder-backups"))
+                .unwrap()
+                .count(),
+            0
+        );
+        drop(controller);
+        owner.stop().await;
+        host.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_local_folder_backup_started_after_launch_is_stored_once() {
+    use tower::ServiceExt;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let host = Disk::new(238).launch(true).await;
+        let owner = private_owner_disk(239, &host).launch(true).await;
+        owner_pool(&owner, &host)
+            .await
+            .discover(host.peer())
+            .await
+            .unwrap();
+        let controller = file_controller(&owner).await;
+        let interrupted = crate::api::interrupted_folder_backups(&controller);
+
+        // The folder is still being backed up when the interrupted ones are continued.
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        host.host.test_after_publication(move || {
+            let _ = ready.send(());
+            let _ = held.recv();
+            Ok(())
+        });
+        let (app, token) = file_api(&owner, controller.clone());
+        let folder = tempfile::tempdir().unwrap();
+        for index in 0..5 {
+            std::fs::write(folder.path().join(format!("{index}.txt")), "new").unwrap();
+        }
+        let body = serde_json::json!({ "path": folder.path().to_string_lossy() });
+        let response = app
+            .oneshot(post_auth_request(
+                &token,
+                "/api/v1/files/upload-local",
+                axum::body::Body::from(body.to_string()),
+                "application/json",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+        started.await.unwrap();
+        release.send(()).unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        crate::api::resume_folder_backups(&controller, interrupted, &stop).await;
+
+        let jobs = owner.disk.config.active().storage.data_dir;
+        while std::fs::read_dir(jobs.join("folder-backups"))
+            .unwrap()
+            .count()
+            > 0
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(owner.db.list_files().unwrap().len(), 5);
+        drop(controller);
+        owner.stop().await;
+        host.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_batch_pack_lost_waiter_restart_resumes_original_members_and_receipt() {
     use tower::ServiceExt;
     tokio::time::timeout(Duration::from_secs(90), async {

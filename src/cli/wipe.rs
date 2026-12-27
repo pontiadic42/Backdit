@@ -99,6 +99,16 @@ fn wipe_data_dir(dir: &Path) {
         }
     }
     remove_if_empty(&logs);
+    // Unfinished folder backups are named after a random identifier.
+    let backups = dir.join("folder-backups");
+    for entry in std::fs::read_dir(&backups).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let stem = path.file_stem().and_then(|stem| stem.to_str());
+        if stem.is_some_and(|stem| uuid::Uuid::parse_str(stem).is_ok()) {
+            remove_file(&path);
+        }
+    }
+    remove_if_empty(&backups);
     wipe_entries(dir, DATA_FILES);
 }
 
