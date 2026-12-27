@@ -55,6 +55,37 @@ fn is_partial_restore(path: &Path) -> bool {
 }
 
 impl Controller {
+    /// Restores that were running when the app was killed cannot continue: delete their
+    /// decrypted temp files and show them as failed. Call before any new restore starts.
+    pub async fn clean_up_interrupted_restores(&self) -> Result<(), ControllerError> {
+        self.metadata_work(|db| {
+            for mut transfer in db.list_all_transfers()? {
+                // A restore that ended by itself has no temp file left.
+                let running = transfer.status == TransferStatus::InProgress;
+                if transfer.direction != TransferDirection::Download
+                    || (!running && transfer.source_path.is_none())
+                {
+                    continue;
+                }
+                if let Some(path) = transfer.source_path.take().map(PathBuf::from)
+                    && is_partial_restore(&path)
+                {
+                    drop(PartialRestore(Some(path)));
+                }
+                if running {
+                    transfer.status = TransferStatus::Failed;
+                    transfer.error =
+                        Some("The app stopped during this restore. Restore the file again.".into());
+                }
+                db.put_transfer(&transfer)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+impl Controller {
     /// Download a file from the network, replacing any file at `output_path`.
     pub async fn download_file(
         &self,
@@ -502,30 +533,5 @@ impl Drop for RunningDownload {
         if let Err(error) = self.db.fail_running_download(&self.id) {
             warn!(%error, transfer_id = %self.id, "Could not mark the stopped download as failed");
         }
-    }
-}
-
-impl Controller {
-    /// Restores that were running when the app was killed cannot continue: delete their
-    /// decrypted temp files and show them as failed. Call before any new restore starts.
-    pub async fn clean_up_interrupted_restores(&self) -> Result<(), ControllerError> {
-        self.metadata_work(|db| {
-            for mut transfer in db.list_active_transfers()? {
-                if transfer.direction != TransferDirection::Download {
-                    continue;
-                }
-                if let Some(path) = transfer.source_path.take().map(PathBuf::from)
-                    && is_partial_restore(&path)
-                {
-                    drop(PartialRestore(Some(path)));
-                }
-                transfer.status = TransferStatus::Failed;
-                transfer.error =
-                    Some("The app stopped during this restore. Restore the file again.".into());
-                db.put_transfer(&transfer)?;
-            }
-            Ok(())
-        })
-        .await
     }
 }

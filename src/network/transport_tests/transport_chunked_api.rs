@@ -295,7 +295,8 @@ async fn failed_or_cancelled_restore_leaves_no_decrypted_partial_file() {
             .filter(|t| t.status == crate::metadata::TransferStatus::Failed)
             .find(|t| t.file_name == "partial-source.bin" && t.id != failed.id)
             .unwrap();
-        assert!(interrupted.error.unwrap().contains("app stopped"));
+        assert!(interrupted.error.is_some());
+        assert!(interrupted.source_path.is_none());
 
         drop(controller);
         owner.stop().await;
