@@ -1,5 +1,5 @@
 use super::*;
-use crate::metadata::HeldRecoveryPieces;
+use crate::metadata::{HeldRecoveryPieces, LocalRecoveryState};
 use crate::recovery::segment::{
     ROOT_BODY_VERSION, RecoveryPublishConfig, RecoveryRootBody, SealedSegment,
     partition_payload_into_segments, seal_root_capsule, seal_segment, unseal_root_and_catalog,
