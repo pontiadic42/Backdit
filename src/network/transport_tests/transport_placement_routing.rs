@@ -314,6 +314,105 @@ async fn production_file_public_backup_restores_from_fourteen_independent_accoun
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_file_overwrite_replaces_an_unfinished_overwrite() {
+    use tower::ServiceExt;
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let host = Disk::new(149).launch(true).await;
+        let owner = private_owner_disk(150, &host).launch(true).await;
+        owner_pool(&owner, &host)
+            .await
+            .discover(host.peer())
+            .await
+            .unwrap();
+        let controller = file_controller(&owner).await;
+        let (app, token) = file_api(&owner, controller.clone());
+        let profile = crate::metadata::StripeProfile::new(16).unwrap();
+        let source = |name: &str| {
+            let path = owner.disk.temp.path().join(name);
+            std::fs::write(&path, name).unwrap();
+            path
+        };
+        let file = controller
+            .upload_file_with_profile(source("version-1"), None, profile)
+            .await
+            .unwrap();
+
+        // First with the unfinished transfer still listed, then after dismissing it as failed.
+        for (round, dismiss) in [false, true].into_iter().enumerate() {
+            let (started_tx, started) = tokio::sync::oneshot::channel();
+            let (release, held) = std::sync::mpsc::channel();
+            host.host.test_after_publication(move || {
+                let _ = started_tx.send(());
+                held.recv().unwrap();
+                Ok(())
+            });
+            let interrupted = source(&format!("interrupted-{round}"));
+            let worker = controller.clone();
+            let path = interrupted.clone();
+            let call =
+                tokio::spawn(async move { worker.overwrite_file(file, path, None, profile).await });
+            started.await.unwrap();
+            let next = source(&format!("next-{round}"));
+            // A running overwrite must not be replaced.
+            assert!(
+                controller
+                    .overwrite_file(file, next.clone(), None, profile)
+                    .await
+                    .is_err()
+            );
+            call.abort();
+            assert!(call.await.unwrap_err().is_cancelled());
+            release.send(()).unwrap();
+            let unfinished = owner
+                .db
+                .list_active_transfers()
+                .unwrap()
+                .into_iter()
+                .find(|t| t.file_id == Some(file))
+                .unwrap();
+            if dismiss {
+                std::fs::remove_file(&interrupted).unwrap();
+                assert!(controller.resume_upload(unfinished.id).await.is_err());
+                let response = app
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("DELETE")
+                            .uri(format!("/api/v1/transfers/{}", unfinished.id))
+                            .header("Authorization", format!("Bearer {}", token.as_str()))
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), axum::http::StatusCode::OK);
+            }
+            assert_eq!(
+                controller
+                    .overwrite_file(file, next.clone(), None, profile)
+                    .await
+                    .unwrap(),
+                file
+            );
+            assert!(owner.db.get_transfer(&unfinished.id).unwrap().is_none());
+            assert!(owner.db.get_pending_backup_intent(file).unwrap().is_none());
+            let output = owner.disk.temp.path().join(format!("restored-{round}"));
+            controller
+                .download_file(file, output.clone())
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(output).unwrap(), std::fs::read(next).unwrap());
+        }
+        drop(app);
+        drop(controller);
+        owner.stop().await;
+        host.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_file_private_resume_preserves_unknown_placement_and_rejects_changed_source() {
     tokio::time::timeout(Duration::from_secs(90), async {
         let host = Disk::new(115).launch(true).await;
