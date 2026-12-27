@@ -323,6 +323,58 @@ async fn own_index_is_recognised_after_lost_replies_and_a_deliberately_old_resto
 }
 
 #[tokio::test]
+async fn a_lost_or_older_database_gets_the_newer_file_list_back() {
+    let swarm = Swarm::new(360).await;
+    let now = current_time().unwrap();
+    let current = swarm.computer(44, "current");
+    let config_dir = tempfile::tempdir().unwrap();
+    let account = current.identity.account().account_id();
+    let record =
+        crate::recovery::lost_database::PublishedIndexRecord::new(config_dir.path(), account);
+    current.add_file("one.txt");
+    current.publish().await.unwrap();
+    assert!(!record.is_newer_than(&current.db, now).unwrap());
+    record.update(&current.db).unwrap();
+
+    // `older` stands for a copy of the database from this moment, `lost` for an empty one.
+    let older = swarm.computer(44, "older");
+    older.restore(Default::default()).await.unwrap();
+    assert!(!record.is_newer_than(&older.db, now).unwrap());
+    current.add_file("two.txt");
+    current.publish().await.unwrap();
+    record.update(&current.db).unwrap();
+    let lost = swarm.computer(44, "lost");
+
+    for (computer, new_file) in [(older, "three.txt"), (lost, "four.txt")] {
+        assert!(record.is_newer_than(&computer.db, now).unwrap());
+        assert!(!computer.db.is_recovery_index_known().unwrap());
+        computer.add_file(new_file);
+        assert!(matches!(
+            computer.publish().await,
+            Err(RecoveryError::RestorePending)
+        ));
+        computer.restore(Default::default()).await.unwrap();
+        assert!(computer.db.is_recovery_index_known().unwrap());
+        computer.publish().await.unwrap();
+        record.update(&computer.db).unwrap();
+    }
+    let next = swarm.computer(44, "next");
+    next.restore(Default::default()).await.unwrap();
+    assert_eq!(
+        next.files(),
+        ["four.txt", "one.txt", "three.txt", "two.txt"]
+    );
+
+    // The record of another account says nothing about this one.
+    let other = swarm.computer(45, "other");
+    let record = crate::recovery::lost_database::PublishedIndexRecord::new(
+        config_dir.path(),
+        other.identity.account().account_id(),
+    );
+    assert!(!record.is_newer_than(&other.db, now).unwrap());
+}
+
+#[tokio::test]
 async fn new_backups_before_the_restore_keep_the_old_file_list() {
     let swarm = Swarm::new(340).await;
     let lost = swarm.computer(42, "lost");
