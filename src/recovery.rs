@@ -15,7 +15,7 @@ pub use capsule::{
 pub use checkpoint::{CHECKPOINT_VERSION_PREFIX, RecoveryCheckpoint};
 pub use engine::{
     DiscoveredRecoveryCapsule, RecoveryRestoreOptions, discover_recovery_capsule,
-    publish_recovery_capsule, restore_clean_machine,
+    publish_recovery_capsule, restore_clean_machine, restore_from_export,
 };
 pub use segment::{
     CAPSULE_SEGMENT_KEY_DOMAIN, CapsuleHostDirEntry, CapsuleSegmentKind, CapsuleSegmentRef,

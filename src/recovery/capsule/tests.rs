@@ -42,6 +42,52 @@ fn test_capsule_seal_and_unseal_roundtrip() {
 }
 
 #[test]
+fn export_file_holds_catalogs_larger_than_a_network_capsule() {
+    let account = test_account();
+    // Random IDs do not compress, so this passes the 1 MiB limit of a network capsule.
+    let tombstones = (0..60_000)
+        .map(|deleted_at| CapsuleTombstone {
+            file_id: Uuid::new_v4(),
+            file_version_id: Uuid::new_v4(),
+            deleted_at,
+        })
+        .collect();
+    let payload = RecoveryCapsulePayload::new(vec![], vec![], vec![], tombstones, vec![]);
+    assert!(RecoveryCapsule::seal(&payload, &account, 1).is_err());
+
+    let bytes = RecoveryCapsule::seal_export(&payload, &account, 1)
+        .unwrap()
+        .encode();
+    assert!(bytes.len() > MAX_CAPSULE_CIPHERTEXT_BYTES);
+    let (header, opened) = RecoveryCapsule::open_export(&bytes, &account).unwrap();
+    assert_eq!(header.sequence, 1);
+    assert_eq!(opened, payload);
+
+    // Hosts and the network still refuse anything over their own limit.
+    assert!(RecoveryCapsuleHeader::decode(&bytes[..HEADER_SIZE]).is_err());
+    assert!(header.verify_signature().is_err());
+}
+
+#[test]
+fn damaged_or_foreign_export_files_are_refused() {
+    let account = test_account();
+    let bytes = RecoveryCapsule::seal_export(&RecoveryCapsulePayload::empty(), &account, 1)
+        .unwrap()
+        .encode();
+    assert!(RecoveryCapsule::open_export(&bytes, &account).is_ok());
+
+    assert!(RecoveryCapsule::open_export(&[], &account).is_err());
+    assert!(RecoveryCapsule::open_export(&bytes[..HEADER_SIZE - 1], &account).is_err());
+    assert!(RecoveryCapsule::open_export(&bytes[..bytes.len() - 1], &account).is_err());
+    let mut flipped = bytes.clone();
+    *flipped.last_mut().unwrap() ^= 1;
+    assert!(RecoveryCapsule::open_export(&flipped, &account).is_err());
+
+    let other = AccountKeys::from_mnemonic(&Mnemonic::from_entropy(&[9; 32]).unwrap()).unwrap();
+    assert!(RecoveryCapsule::open_export(&bytes, &other).is_err());
+}
+
+#[test]
 fn test_capsule_file_roundtrip_with_cryptographic_fidelity() {
     let account = test_account();
     let file_id = Uuid::new_v4();
@@ -124,7 +170,11 @@ fn test_capsule_rejects_oversized_plaintext_before_decode() {
     let account = test_account();
     let oversized = vec![0u8; MAX_CAPSULE_PLAINTEXT_BYTES + 1];
     assert!(matches!(
-        decode_capsule_plaintext(&oversized, account.account_id()),
+        decode_capsule_plaintext(
+            &oversized,
+            account.account_id(),
+            MAX_CAPSULE_PLAINTEXT_BYTES
+        ),
         Err(RecoveryError::InvalidBackup(_))
     ));
 }
