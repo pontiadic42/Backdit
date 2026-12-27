@@ -73,16 +73,16 @@ pub fn install_service() -> anyhow::Result<()> {
 
     manager.install(ctx)?;
 
-    tracing::info!("✅ Service installed successfully!");
+    if let Err(error) = manager.start(ServiceStartCtx { label }) {
+        anyhow::bail!(
+            "The service {SERVICE_LABEL} was installed, but it is not running because it failed to start: {error}"
+        );
+    }
+
+    tracing::info!("✅ Service installed and started!");
     tracing::info!("");
     tracing::info!("   Service Label: {}", SERVICE_LABEL);
     tracing::info!("");
-
-    // Try to start the service
-    match manager.start(ServiceStartCtx { label }) {
-        Ok(_) => tracing::info!("🚀 Service started!"),
-        Err(e) => tracing::warn!("⚠️  Service installed but failed to start: {}", e),
-    }
 
     Ok(())
 }
