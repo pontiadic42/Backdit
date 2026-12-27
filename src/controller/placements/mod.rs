@@ -372,14 +372,6 @@ impl OwnerTransfers {
                     ) {
                         self.clients
                             .mark_insufficient_credit(client.endpoint().peer);
-                    } else if matches!(
-                        err,
-                        crate::network::NetworkError::PlacementRejected(
-                            crate::network::protocol::RemoteError::QuotaExceeded
-                                | crate::network::protocol::RemoteError::DiskFull
-                        )
-                    ) {
-                        self.clients.mark_quota_exceeded(client.endpoint().peer);
                     }
                     return Err(err.into());
                 }

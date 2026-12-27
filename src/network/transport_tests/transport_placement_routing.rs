@@ -45,14 +45,6 @@ async fn upload_moves_on_when_a_host_has_no_space_left() {
             .filter(|(_, row)| row.state == crate::metadata::PlacementState::Committed)
             .count();
         assert_eq!(committed, 14);
-        assert!(
-            controller
-                .placement_clients()
-                .quota_exceeded_peers()
-                .contains(&full.peer()),
-            "later uploads must skip the full host for a while"
-        );
-
         drop(controller);
         owner.stop().await;
         for host in hosts {
