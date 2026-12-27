@@ -89,19 +89,35 @@ pub(super) fn check_admission(
     Ok(())
 }
 /// `claim_root` writes this marker once; it disappears together with the drive.
-pub(super) fn root_is_attached(root: &Path) -> bool {
+pub(super) fn root_is_attached(root: &Path, lock: &File) -> bool {
     fs::read(root.join("store.kind")).is_ok_and(|kind| kind == STORE_KIND)
+        && is_opened_store(root, lock)
+}
+/// False when a drive was mounted over the folder that this store opened. Its pieces can be read,
+/// but the inventory does not know them, so nothing may be added before a restart.
+#[cfg(unix)]
+fn is_opened_store(root: &Path, lock: &File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let same_file = |a: fs::Metadata, b: fs::Metadata| (a.dev(), a.ino()) == (b.dev(), b.ino());
+    match (fs::metadata(root.join("store.lock")), lock.metadata()) {
+        (Ok(current), Ok(opened)) => same_file(current, opened),
+        _ => false,
+    }
+}
+#[cfg(not(unix))]
+fn is_opened_store(_root: &Path, _lock: &File) -> bool {
+    true
 }
 /// Refuse to create folders in an empty mount point, which would fill the system disk with
 /// pieces that become unreachable as soon as the hosting drive is mounted again.
-pub(super) fn require_attached(root: &Path) -> Result<(), HostedStorageError> {
-    if root_is_attached(root) {
+pub(super) fn require_attached(root: &Path, lock: &File) -> Result<(), HostedStorageError> {
+    if root_is_attached(root, lock) {
         return Ok(());
     }
     // Owners understand this kind as "no room here" and use another host.
     Err(std::io::Error::new(
         std::io::ErrorKind::QuotaExceeded,
-        "Hosting folder is missing or empty; is its drive connected?",
+        "Hosting folder is missing, empty or was replaced; connect its drive and restart Backdit",
     )
     .into())
 }

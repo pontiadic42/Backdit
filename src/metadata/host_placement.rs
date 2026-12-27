@@ -486,6 +486,31 @@ impl MetadataDb {
         Ok(next)
     }
 
+    /// Remember across restarts since when the hosting drive is missing.
+    pub(crate) fn track_lost_hosting_drive(
+        &self,
+        lost: bool,
+        now: u64,
+    ) -> Result<Option<u64>, MetadataError> {
+        const KEY: &[u8] = b"hosted:drive_lost_since";
+        let mut transaction = self.begin_write_critical()?;
+        transaction.set_durability(Durability::Immediate)?;
+        let since = {
+            let mut table = transaction.open_table(super::TABLE_STORAGE_METRICS)?;
+            let known = table
+                .get(KEY)?
+                .and_then(|value| value.value().try_into().ok().map(u64::from_be_bytes));
+            let since = lost.then(|| known.unwrap_or(now).min(now));
+            match since {
+                Some(since) => table.insert(KEY, since.to_be_bytes().as_slice())?,
+                None => table.remove(KEY)?,
+            };
+            since
+        };
+        transaction.commit()?;
+        Ok(since)
+    }
+
     /// Lists all hosted placement records stored by this node.
     pub fn list_hosted_placements(&self) -> Result<Vec<HostedPlacementRecord>, MetadataError> {
         let transaction = self.db.begin_read()?;
