@@ -18,6 +18,7 @@ use crate::config::{MetadataConfig, MetadataDurability};
 
 /// Metadata schema is independent from individual record envelope versions.
 pub const METADATA_SCHEMA_VERSION: u32 = 5;
+const MISSING_RECOVERY_PARTS_KEY: &[u8] = b"recovery_capsule_missing_parts";
 
 #[derive(Debug, Clone, Copy)]
 struct MetadataWriteOptions {
@@ -348,6 +349,22 @@ impl MetadataDb {
             .is_some_and(|v| v.value().first().copied().unwrap_or(0) != 0))
     }
 
+    /// Records that this catalog was restored without `parts` unreadable recovery index parts
+    /// (`0` clears it). While set, the catalog is not published over the complete index.
+    pub fn set_missing_recovery_parts(&self, parts: u32) -> Result<(), MetadataError> {
+        let write_txn = self.begin_write_critical()?;
+        {
+            let mut table = write_txn.open_table(TABLE_STORAGE_METRICS)?;
+            if parts == 0 {
+                table.remove(MISSING_RECOVERY_PARTS_KEY)?;
+            } else {
+                table.insert(MISSING_RECOVERY_PARTS_KEY, parts.to_be_bytes().as_slice())?;
+            }
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
     /// Remember which version of the catalog was last published inside the recovery root, and when.
     pub(crate) fn set_inline_index_published(
         &self,
@@ -363,6 +380,21 @@ impl MetadataDb {
         }
         write_txn.commit()?;
         Ok(())
+    }
+
+    /// Number of recovery index parts missing from this catalog, or `0` if it is complete.
+    pub fn missing_recovery_parts(&self) -> Result<u32, MetadataError> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(TABLE_STORAGE_METRICS)?;
+        table
+            .get(MISSING_RECOVERY_PARTS_KEY)?
+            .map(|v| {
+                v.value().try_into().map(u32::from_be_bytes).map_err(|_| {
+                    MetadataError::InvalidRecord("bad missing recovery parts record".into())
+                })
+            })
+            .transpose()
+            .map(Option::unwrap_or_default)
     }
 
     /// The catalog version and time saved by [`Self::set_inline_index_published`].

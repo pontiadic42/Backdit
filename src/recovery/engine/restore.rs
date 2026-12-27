@@ -17,6 +17,10 @@ pub struct RecoveryRestoreOptions {
     /// Honor the `< 14`-peer relaxation switch (`allow_degraded_open_mesh` /
     /// `allow_degraded_backups`) when validating segment distinct-account diversity.
     pub allow_degraded_hosts: bool,
+    /// Restore the readable segments when others stay unreadable, instead of failing. The
+    /// restored catalog is marked incomplete (`MetadataDb::missing_recovery_parts`) and is not
+    /// published over the complete capsule.
+    pub allow_partial: bool,
     /// Optional external monotonic sequence floor (e.g. from an existing `metadata.redb`
     /// or `--min-sequence` CLI flag).
     pub min_sequence_floor: Option<u64>,
@@ -24,6 +28,14 @@ pub struct RecoveryRestoreOptions {
     /// and exact root-body hash when `discovered_seq == checkpoint.sequence`.
     pub checkpoint: Option<crate::recovery::RecoveryCheckpoint>,
 }
+
+/// How often each segment is tried before it counts as unreadable.
+const SEGMENT_RECOVERY_ATTEMPTS: usize = 3;
+const SEGMENT_RETRY_DELAY: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(20)
+} else {
+    std::time::Duration::from_secs(5)
+};
 
 async fn recover_single_segment(
     seg_ref: &CapsuleSegmentRef,
@@ -291,31 +303,67 @@ pub async fn restore_clean_machine(
     let host_dir = Arc::new(root_body.host_directory.clone());
     let total_segments = root_body.segments.len();
 
-    let indexed_segments: Vec<Result<(usize, SegmentPayload), RecoveryError>> =
-        stream::iter(root_body.segments.clone().into_iter().enumerate())
-            .map(|(idx, seg_ref)| {
-                let pool = Arc::clone(&pool);
-                let host_dir = Arc::clone(&host_dir);
-                async move {
-                    let seg_payload =
-                        recover_single_segment(&seg_ref, &host_dir, &pool, metadata, account)
-                            .await?;
-                    Ok((idx, seg_payload))
-                }
-            })
-            .buffer_unordered(CAPSULE_PUBLISH_CONCURRENCY)
-            .collect()
-            .await;
-
+    // Try every segment before giving up on any, and retry the failed ones: hosts that were
+    // briefly offline or busy must not block the rest of the catalog.
     let mut ordered: Vec<Option<SegmentPayload>> = vec![None; total_segments];
-    for item in indexed_segments {
-        let (idx, seg_payload) = item?;
-        ordered[idx] = Some(seg_payload);
+    let mut pending: Vec<usize> = (0..total_segments).collect();
+    let mut last_error = None;
+    for attempt in 0..SEGMENT_RECOVERY_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(SEGMENT_RETRY_DELAY).await;
+        }
+        let results: Vec<(usize, Result<SegmentPayload, RecoveryError>)> =
+            stream::iter(std::mem::take(&mut pending))
+                .map(|idx| {
+                    let pool = Arc::clone(&pool);
+                    let host_dir = Arc::clone(&host_dir);
+                    let seg_ref = root_body.segments[idx].clone();
+                    async move {
+                        let result =
+                            recover_single_segment(&seg_ref, &host_dir, &pool, metadata, account)
+                                .await;
+                        (idx, result)
+                    }
+                })
+                .buffer_unordered(CAPSULE_PUBLISH_CONCURRENCY)
+                .collect()
+                .await;
+        for (idx, result) in results {
+            match result {
+                Ok(seg_payload) => ordered[idx] = Some(seg_payload),
+                Err(err) => {
+                    warn!(
+                        segment = %root_body.segments[idx].segment_id,
+                        attempt = attempt + 1,
+                        error = %err,
+                        "Could not read recovery segment"
+                    );
+                    last_error = Some(err);
+                    pending.push(idx);
+                }
+            }
+        }
+        if pending.is_empty() {
+            break;
+        }
     }
-    let mut ordered_segments: Vec<SegmentPayload> = ordered
-        .into_iter()
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| RecoveryError::InvalidBackup("Missing recovered segment slot".into()))?;
+
+    let unreadable = pending.len();
+    if unreadable > 0 {
+        if !options.allow_partial || (unreadable == total_segments && inline_catalog.is_none()) {
+            return Err(RecoveryError::SegmentsUnreadable {
+                unreadable,
+                total: total_segments,
+                reason: last_error.map_or_else(String::new, |err| err.to_string()),
+            });
+        }
+        warn!(
+            unreadable,
+            total_segments,
+            "Partial recovery allowed; restoring only the readable recovery segments"
+        );
+    }
+    let mut ordered_segments: Vec<SegmentPayload> = ordered.into_iter().flatten().collect();
     // Newer than the segments. Publish again soon, in case hosts have credit for segments now.
     let publish_again = inline_catalog.is_some();
     ordered_segments.extend(inline_catalog);
@@ -334,21 +382,37 @@ pub async fn restore_clean_machine(
         total_segments
     );
     let restored_capsule_hash = winner_header.canonical_hash();
+    let missing_parts = u32::try_from(unreadable).unwrap_or(u32::MAX);
     run_db_blocking(|| {
         // Backups made before the index was found are not in it and still have to be published.
         let has_new_backups = !metadata.list_files()?.is_empty();
+        // Mark an incomplete catalog before filling it, so a crash in between cannot leave
+        // partial data that looks complete.
+        if missing_parts > 0 {
+            metadata.set_missing_recovery_parts(missing_parts)?;
+        }
         metadata.hydrate_recovery_capsule_with_segments(
             &payload,
             &ledgers,
             Some(&root_body),
             Some(restored_capsule_hash),
         )?;
+        if missing_parts == 0 {
+            metadata.set_missing_recovery_parts(0)?;
+        }
         if let Err(err) = metadata.set_capsule_dirty(has_new_backups || publish_again) {
             warn!(error = %err, "Failed updating capsule dirty flag after hydration");
         }
         Ok::<_, RecoveryError>(())
     })?;
-    info!("Clean-machine disaster recovery successfully completed!");
+    if missing_parts == 0 {
+        info!("Clean-machine disaster recovery successfully completed!");
+    } else {
+        warn!(
+            missing_parts,
+            total_segments, "Clean-machine disaster recovery completed with an incomplete catalog"
+        );
+    }
 
     Ok((winner_header, payload, discovery_summary))
 }
