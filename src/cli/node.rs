@@ -57,6 +57,47 @@ pub(super) async fn run_node_with_tray(
     .await
 }
 
+/// Restores the file list from the hosts if the database was lost or replaced by an older copy,
+/// and remembers what this installation publishes so that the next start can tell.
+fn watch_for_lost_database(
+    runtime_config: &RuntimeConfig,
+    bundle: &IdentityBundle,
+    db: &Arc<MetadataDb>,
+    cancel: &CancellationToken,
+    tasks: &mut JoinSet<()>,
+) -> anyhow::Result<()> {
+    let config_dir = runtime_config
+        .path()
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Configuration has no parent directory"))?;
+    let record = backdit::recovery::lost_database::PublishedIndexRecord::new(
+        config_dir,
+        bundle.account().account_id(),
+    );
+    if record.is_newer_than(db, backdit::common::time::unix_timestamp()?)? {
+        tracing::warn!(
+            "The database is missing or older than the published file list; restoring the list from the hosts"
+        );
+        let data_dir = &runtime_config.active().storage.data_dir;
+        std::fs::write(data_dir.join(".needs_cloud_header_sync"), [])?;
+    }
+    let db = db.clone();
+    let stop = cancel.clone();
+    tasks.spawn(async move {
+        loop {
+            // Once more when stopping, so that a publish just before is not missed.
+            let running = ready_after(&stop, Duration::from_secs(10)).await;
+            if let Err(error) = record.update(&db) {
+                tracing::warn!(%error, "Could not remember the published recovery index");
+            }
+            if !running {
+                return;
+            }
+        }
+    });
+    Ok(())
+}
+
 async fn run_owned_node_with_tray(
     runtime_config: Arc<RuntimeConfig>,
     bundle: Arc<IdentityBundle>,
@@ -244,6 +285,8 @@ async fn run_owned_node_with_tray(
             }
         });
     }
+    // Before anything can publish.
+    watch_for_lost_database(&runtime_config, &bundle, &db, &cancel, &mut tasks)?;
     let gc = GarbageCollector::new(db.clone(), hosted_store.clone());
     let gc_cancel = cancel.clone();
     tasks.spawn(gc.run_with_cancellation(gc_cancel));
@@ -342,9 +385,8 @@ async fn run_owned_node_with_tray(
                 if !marker.exists() || stop.is_cancelled() {
                     return;
                 }
-                // Only a known index means that nothing is left to restore. New backups do not.
-                match db.load_local_recovery_state() {
-                    Ok(state) if state.published_root.is_some() => {
+                match db.is_recovery_index_known() {
+                    Ok(true) => {
                         let _ = std::fs::remove_file(&marker);
                         return;
                     }
