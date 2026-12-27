@@ -476,6 +476,63 @@ async fn capsule_store_and_get_roundtrip() {
 }
 
 #[tokio::test]
+async fn interrupted_capsule_write_is_removed_at_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Arc::new(
+        RuntimeConfig::new(BackditConfig::default(), &dir.path().join("config.toml")).unwrap(),
+    );
+    let root = dir.path().join("hosted");
+    let workers = WorkerSet::new(CancellationToken::new());
+    let store = HostedObjectStore::open(root.clone(), config.clone(), workers.clone())
+        .await
+        .unwrap();
+    let account = crate::account::AccountKeys::from_mnemonic(
+        &bip39::Mnemonic::from_entropy(&[9; 32]).unwrap(),
+    )
+    .unwrap();
+    let locator = crate::recovery::capsule::compute_capsule_locator(&account);
+    let capsule = RecoveryCapsule::seal(
+        &crate::recovery::capsule::RecoveryCapsulePayload::empty(),
+        &account,
+        1,
+    )
+    .unwrap();
+    store.store_capsule(locator, capsule.clone()).await.unwrap();
+    let committed = store.usage().await.unwrap().committed_bytes;
+    workers
+        .shutdown(std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+    drop(store);
+
+    // A crash in `atomic_write` leaves its temporary file next to the finished one.
+    let leftover = root.join("capsules").join(format!(
+        "{}.tmp-{}",
+        capsule_filename(account.account_id(), &locator),
+        uuid::Uuid::new_v4()
+    ));
+    fs::write(&leftover, vec![0; 4096]).unwrap();
+
+    let workers = WorkerSet::new(CancellationToken::new());
+    let store = HostedObjectStore::open(root, config, workers.clone())
+        .await
+        .unwrap();
+    assert!(!leftover.exists(), "the leftover file is never removed");
+    assert_eq!(store.usage().await.unwrap().committed_bytes, committed);
+    assert_eq!(
+        store
+            .get_capsule(account.account_id(), &locator)
+            .await
+            .unwrap(),
+        Some(capsule)
+    );
+    workers
+        .shutdown(std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn capsule_inplace_supersession_monotonicity() {
     let (store, _, _dir) = store().await;
     let account = crate::account::AccountKeys::from_mnemonic(
