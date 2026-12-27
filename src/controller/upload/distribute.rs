@@ -12,6 +12,7 @@ pub(super) fn is_peer_failover_error(error: &ControllerError) -> bool {
                     | crate::network::protocol::RemoteError::DiskFull
             ) | crate::network::NetworkError::Protocol(_)
                 | crate::network::NetworkError::PeerUnreachable(_)
+                | crate::network::NetworkError::NotHosting(_)
         )
     )
 }
@@ -754,7 +755,7 @@ mod eligibility_tests {
 
     #[test]
     fn protocol_and_relayed_only_errors_are_per_peer_failover_not_upload_abort() {
-        let proto_err = ControllerError::Network(crate::network::NetworkError::Protocol(
+        let proto_err = ControllerError::Network(crate::network::NetworkError::NotHosting(
             "Peer does not support placement stream protocol".into(),
         ));
         let relayed_err = ControllerError::Network(crate::network::NetworkError::PeerUnreachable(
