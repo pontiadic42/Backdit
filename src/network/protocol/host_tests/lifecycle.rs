@@ -480,13 +480,11 @@ async fn unplugged_hosting_drive_answers_evicted_and_recovers_when_reconnected()
     );
     // New pieces must not land in the empty mount point.
     let other = crate::metadata::PlacementId::random();
-    assert!(matches!(
-        store(&f, token, other, b"must not reach the system disk")
-            .await
-            .control
-            .body,
-        ResponseOperation::Error { .. }
-    ));
+    // A definite refusal, so that the owner uses another host instead of waiting for this one.
+    assert_error(
+        store(&f, token, other, b"must not reach the system disk").await,
+        RemoteError::QuotaExceeded,
+    );
     assert_eq!(std::fs::read_dir(&mounted).unwrap().count(), 0);
 
     std::fs::remove_dir(&mounted).unwrap();

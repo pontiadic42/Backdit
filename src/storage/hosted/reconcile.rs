@@ -98,8 +98,9 @@ pub(super) fn require_attached(root: &Path) -> Result<(), HostedStorageError> {
     if root_is_attached(root) {
         return Ok(());
     }
+    // Owners understand this kind as "no room here" and use another host.
     Err(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
+        std::io::ErrorKind::QuotaExceeded,
         "Hosting folder is missing or empty; is its drive connected?",
     )
     .into())

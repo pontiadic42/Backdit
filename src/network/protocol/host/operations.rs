@@ -63,6 +63,22 @@ impl HostService {
         {
             return Err(denied());
         }
+        if matches!(
+            body,
+            RequestOperation::Store { .. } | RequestOperation::StoreCapsule { .. }
+        ) && !self.objects.is_attached().await
+        {
+            // A definite refusal lets the owner pick another host. An internal error would
+            // leave it unsure whether the piece was stored, which pauses its whole upload.
+            tracing::warn!("Refused to store a piece because the hosting drive is missing");
+            return Ok((
+                session,
+                ResponseOperation::Error {
+                    code: RemoteError::QuotaExceeded,
+                },
+                vec![],
+            ));
+        }
         match body {
             RequestOperation::Store {
                 placement,
