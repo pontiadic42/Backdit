@@ -276,6 +276,15 @@ async fn manual_repair_reports_when_missing_pieces_were_not_replaced() {
                 .await
                 .unwrap();
         }
+        // Never put two pieces on one host, so a lost piece really has nowhere to go.
+        owner
+            .disk
+            .config
+            .update(|cfg| {
+                cfg.network.allow_degraded_open_mesh = false;
+                Ok(())
+            })
+            .unwrap();
         let controller = file_controller(&owner).await;
         let input = owner.disk.temp.path().join("repair-report.bin");
         tokio::fs::write(&input, b"REPAIR_REPORT_".repeat(256))
