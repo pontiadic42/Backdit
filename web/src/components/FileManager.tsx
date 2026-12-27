@@ -106,6 +106,12 @@ export function FileManager() {
         try {
             setLoading(true);
             const data: FilesResponse = await api.getFiles({ page, limit, search: search || undefined });
+            // Deleting the last file of the last page leaves a page that no longer exists.
+            const lastPage = Math.max(1, data.total_pages);
+            if (page > lastPage) {
+                setPage(lastPage);
+                return;
+            }
             setFiles(data.files);
             setTotal(data.total);
             setTotalPages(data.total_pages);
