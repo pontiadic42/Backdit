@@ -323,29 +323,6 @@ impl MetadataDb {
         Ok(txn)
     }
 
-    /// Persist whether local metadata has un-published Recovery Capsule changes.
-    pub fn set_capsule_dirty(&self, dirty: bool) -> Result<(), MetadataError> {
-        const KEY: &[u8] = b"recovery_capsule_dirty";
-        let write_txn = self.begin_write_critical()?;
-        {
-            let mut table = write_txn.open_table(TABLE_STORAGE_METRICS)?;
-            let val: [u8; 1] = [u8::from(dirty)];
-            table.insert(KEY, val.as_slice())?;
-        }
-        write_txn.commit()?;
-        Ok(())
-    }
-
-    /// Read persisted Recovery Capsule dirty flag (survives crashes inside debounce window).
-    pub fn is_capsule_dirty(&self) -> Result<bool, MetadataError> {
-        const KEY: &[u8] = b"recovery_capsule_dirty";
-        let read_txn = self.db.begin_read()?;
-        let table = read_txn.open_table(TABLE_STORAGE_METRICS)?;
-        Ok(table
-            .get(KEY)?
-            .is_some_and(|v| v.value().first().copied().unwrap_or(0) != 0))
-    }
-
     /// Note a garbage collection at `now` and return since when they have run without a gap of
     /// more than `max_gap` seconds. A clock that was changed counts as a gap too.
     pub(crate) fn note_gc_run(&self, now: u64, max_gap: u64) -> Result<u64, MetadataError> {
@@ -371,6 +348,29 @@ impl MetadataDb {
         };
         write_txn.commit()?;
         Ok(since)
+    }
+
+    /// Persist whether local metadata has un-published Recovery Capsule changes.
+    pub fn set_capsule_dirty(&self, dirty: bool) -> Result<(), MetadataError> {
+        const KEY: &[u8] = b"recovery_capsule_dirty";
+        let write_txn = self.begin_write_critical()?;
+        {
+            let mut table = write_txn.open_table(TABLE_STORAGE_METRICS)?;
+            let val: [u8; 1] = [u8::from(dirty)];
+            table.insert(KEY, val.as_slice())?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    /// Read persisted Recovery Capsule dirty flag (survives crashes inside debounce window).
+    pub fn is_capsule_dirty(&self) -> Result<bool, MetadataError> {
+        const KEY: &[u8] = b"recovery_capsule_dirty";
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(TABLE_STORAGE_METRICS)?;
+        Ok(table
+            .get(KEY)?
+            .is_some_and(|v| v.value().first().copied().unwrap_or(0) != 0))
     }
 
     /// Persist the sequence number of the last successfully published Recovery Capsule.
