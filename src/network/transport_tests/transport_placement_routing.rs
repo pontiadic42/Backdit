@@ -69,6 +69,110 @@ async fn production_owner_unrestorable_receipt_remains_pending_until_authorized_
     .unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_local_restore_never_replaces_a_file_that_appeared_meanwhile() {
+    use tower::ServiceExt;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let host = Disk::new(175).launch(true).await;
+        let owner = private_owner_disk(176, &host).launch(true).await;
+        owner_pool(&owner, &host)
+            .await
+            .discover(host.peer())
+            .await
+            .unwrap();
+        let controller = file_controller(&owner).await;
+        let (app, token) = file_api(&owner, controller.clone());
+        let profile = crate::metadata::StripeProfile::new(16).unwrap();
+        let mut files = Vec::new();
+        for folder in ["one", "two"] {
+            let dir = owner.disk.temp.path().join(folder);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("notes.txt"), folder).unwrap();
+            files.push(
+                controller
+                    .upload_file_with_profile(dir.join("notes.txt"), None, profile)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let target = tempfile::tempdir().unwrap();
+        let restore = |file: uuid::Uuid, overwrite: bool| {
+            let body = serde_json::json!({
+                "dest_dir": target.path().to_string_lossy(),
+                "overwrite": overwrite,
+            });
+            app.clone().oneshot(post_auth_request(
+                &token,
+                &format!("/api/v1/files/{file}/download-local"),
+                axum::body::Body::from(body.to_string()),
+                "application/json",
+            ))
+        };
+        let settled = || async {
+            use crate::metadata::{TransferDirection, TransferStatus};
+            loop {
+                let restores: Vec<_> = owner
+                    .db
+                    .list_all_transfers()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|t| t.direction == TransferDirection::Download)
+                    .collect();
+                if restores
+                    .iter()
+                    .all(|t| t.status != TransferStatus::InProgress)
+                    && restores.len() >= 2
+                {
+                    break restores;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+
+        // Both are accepted because neither has written its file yet.
+        let held = controller
+            .test_hold_stripe(crate::metadata::StripeProfile::default())
+            .await;
+        for file in &files {
+            let response = restore(*file, false).await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+        }
+        drop(held);
+        let restores = settled().await;
+        let kept = std::fs::read_to_string(target.path().join("notes.txt")).unwrap();
+        let refused: Vec<_> = restores.iter().filter(|t| t.error.is_some()).collect();
+        assert_eq!(refused.len(), 1, "one restore must report the conflict");
+        assert_ne!(
+            refused[0].file_id,
+            Some(files[usize::from(kept == "two")]),
+            "the restore that reported success must own the file on disk"
+        );
+        assert!(
+            refused[0]
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("already exists at")
+        );
+        assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 1);
+
+        // Asking to overwrite still replaces it.
+        let other = files[usize::from(kept == "one")];
+        let response = restore(other, true).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+        while std::fs::read_to_string(target.path().join("notes.txt")).unwrap() == kept {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        settled().await;
+        drop(app);
+        drop(controller);
+        owner.stop().await;
+        host.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn production_shared_client_permanent_revocation_cannot_be_rolled_back_by_stale_route_lookup()
 {
