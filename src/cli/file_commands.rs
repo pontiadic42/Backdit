@@ -14,6 +14,8 @@ use backdit::network::start_network_runtime;
 use super::daemon_delegate;
 use super::helpers::{build_owned_store, format_bytes, map_db_lock_error};
 
+const RECOVERY_INDEX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 /// Run the put (upload) command.
 pub fn run_put(file: PathBuf, direct: bool) -> anyhow::Result<()> {
     if !file.exists() {
@@ -113,6 +115,7 @@ async fn upload_file(
 
     // Upload the file - streaming directly, no HTTP
     let upload_result = controller.upload_file(file.clone()).await;
+    publish_recovery_index(&controller, &db).await;
 
     // Stop producers before the durable final metadata flush.
     cancel.cancel();
@@ -120,7 +123,7 @@ async fn upload_file(
         .await
         .map_err(|_| anyhow::anyhow!("Network shutdown deadline exceeded"))???;
     storage_workers
-        .drain(std::time::Duration::from_secs(30))
+        .shutdown(std::time::Duration::from_secs(30))
         .await?;
     let final_db = db.clone();
     tokio::task::spawn_blocking(move || final_db.shutdown()).await??;
@@ -379,6 +382,7 @@ async fn repair_file_async(
     }
 
     let repair_result = controller.repair_file(file_id).await;
+    publish_recovery_index(&controller, &db).await;
 
     // Stop producers before the durable final metadata flush.
     cancel.cancel();
@@ -386,7 +390,7 @@ async fn repair_file_async(
         .await
         .map_err(|_| anyhow::anyhow!("Network shutdown deadline exceeded"))???;
     storage_workers
-        .drain(std::time::Duration::from_secs(30))
+        .shutdown(std::time::Duration::from_secs(30))
         .await?;
     let final_db = db.clone();
     tokio::task::spawn_blocking(move || final_db.shutdown()).await??;
@@ -496,19 +500,56 @@ fn run_file_delete_direct(file_id: uuid::Uuid) -> anyhow::Result<()> {
             storage_workers.clone(),
         );
 
-        controller.delete_file_from_network(file_id).await?;
-        controller.invalidate_file_durability(file_id);
-        let _ = db.delete_file_health(&file_id);
-        db.delete_file(&file_id)?;
+        let delete_result = delete_file(&controller, &db, file_id).await;
+        publish_recovery_index(&controller, &db).await;
 
         cancel.cancel();
         let _ = network.task.await;
         storage_workers
-            .drain(std::time::Duration::from_secs(30))
+            .shutdown(std::time::Duration::from_secs(30))
             .await?;
         let final_db = db.clone();
         tokio::task::spawn_blocking(move || final_db.shutdown()).await??;
+        delete_result?;
         println!("Deleted file {} from network", file_id);
         Ok(())
     })
+}
+
+async fn delete_file(
+    controller: &backdit::controller::Controller,
+    db: &backdit::metadata::MetadataDb,
+    file_id: uuid::Uuid,
+) -> anyhow::Result<()> {
+    controller.delete_file_from_network(file_id).await?;
+    controller.invalidate_file_durability(file_id);
+    let _ = db.delete_file_health(&file_id);
+    match db.delete_file(&file_id) {
+        // Deleting a packed file already removes its entry.
+        Ok(()) | Err(backdit::metadata::MetadataError::FileNotFound(_)) => {}
+        Err(error) => return Err(error.into()),
+    }
+    controller.mark_capsule_dirty();
+    Ok(())
+}
+
+/// Send a changed recovery index to the hosts before a direct command exits. No daemon is
+/// running that would do it later, and the 24 recovery words only restore what the index lists.
+async fn publish_recovery_index(
+    controller: &backdit::controller::Controller,
+    db: &backdit::metadata::MetadataDb,
+) {
+    if !db.is_capsule_dirty().unwrap_or(true) {
+        return;
+    }
+    let publish = controller.publish_recovery_capsule();
+    let error = match tokio::time::timeout(RECOVERY_INDEX_TIMEOUT, publish).await {
+        Ok(Ok(_)) => return,
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => "timed out".to_string(),
+    };
+    tracing::warn!(
+        "⚠️  The recovery index was not updated: {error}. Until `backdit daemon` runs again, \
+         the 24 recovery words cannot restore this change."
+    );
 }
