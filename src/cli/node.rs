@@ -137,6 +137,9 @@ async fn run_owned_node_with_tray(
     let store = Arc::new(build_owned_store(&config, workers.clone()).await?);
     #[cfg(target_os = "linux")]
     log_linux_udp_buffer_advisory();
+    if let Some(advice) = backdit::storage::memory::prepare_lock_limit() {
+        tracing::warn!("{advice}");
+    }
 
     let network = start_placement_network_runtime(
         bundle.clone(),

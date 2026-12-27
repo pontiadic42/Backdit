@@ -205,6 +205,14 @@ If your machine or drive fails completely, you can recover your backed-up files 
    - **Live upload progress:** Both the Web UI Transfers panel and CLI `backdit put` stream live sub-stripe byte progress, speed, and ETA from the first second of an upload while preserving atomic 64 MB stripe checkpoints in `metadata.redb`.
 3. Restore your files via the Web UI (**Files -> Restore**) or CLI (`backdit get <file_id> <output>`).
 
+<a id="linux-locked-memory"></a>**Linux locked memory:** Backdit keeps unencrypted pieces in locked memory, which is never written to swap, and needs up to 128 MiB of it. Many Linux systems allow a normal user only 8 MiB, and then backups, restores and hosting fail on larger pieces. The daemon raises the limit as far as it may and logs a warning if it is still too low. The Docker Compose file and the system service from `backdit service install` already set it. To raise it when you start `backdit daemon` yourself, run the following, then log out and back in:
+
+```bash
+echo "$USER - memlock 262144" | sudo tee /etc/security/limits.d/backdit.conf
+```
+
+If your desktop session is started by `systemd` and `ulimit -l` still shows a low number, also set `DefaultLimitMEMLOCK=256M` in `/etc/systemd/system.conf` and `/etc/systemd/user.conf`, and restart the computer.
+
 **Linux QUIC WAN tuning:** On Linux hosts, raising UDP socket buffers to 7.5 MB (`sudo sysctl -w net.core.rmem_max=7500000 net.core.wmem_max=7500000`) significantly improves multi-region WAN upload/download throughput; the daemon logs a startup advisory if either sysctl is below `2.5 MB`.
 
 **What happens to your account after losing all hosted peer chunks?**
