@@ -465,14 +465,7 @@ fn run_restore(
         allow_degraded_hosts_flag.unwrap_or_else(|| config.network.allows_degraded_hosts());
 
     let db_path = resolved_data_dir.join("metadata.redb");
-    let existing_sequence_floor = if db_path.exists() {
-        MetadataDb::open(&db_path, &config.metadata)
-            .ok()
-            .and_then(|existing| existing.last_published_capsule_seq().ok())
-            .filter(|&seq| seq > 0)
-    } else {
-        None
-    };
+    let existing_sequence_floor = existing_sequence_floor(&db_path, &config.metadata)?;
 
     // Hydrate into a temporary staging database and atomically move it into `metadata.redb`
     // only after decode and hydration succeed, so failed restores never leave a dirty DB.
@@ -539,10 +532,13 @@ fn run_restore(
         }
     };
 
-    if let Err(err) = replace_file_atomically(&staging_db_path, &db_path) {
-        let _ = std::fs::remove_file(&staging_db_path);
-        return Err(err).context("Failed to move hydrated staging database into place");
-    }
+    let previous_db_path = match replace_database(&staging_db_path, &db_path) {
+        Ok(previous) => previous,
+        Err(err) => {
+            let _ = std::fs::remove_file(&staging_db_path);
+            return Err(err).context("Failed to move hydrated staging database into place");
+        }
+    };
 
     if let Some(summary) = discovery_summary {
         println!(
@@ -612,6 +608,12 @@ fn run_restore(
     println!("Capsule sequence: {}", header.sequence);
     println!("Ciphertext size: {} bytes", header.ciphertext_len);
     println!("Database atomically hydrated at: {}", db_path.display());
+    if let Some(previous) = previous_db_path {
+        println!(
+            "The previous database was kept at {}. It may list newer backups and the pieces this computer stores for others. Delete it once you no longer need it.",
+            previous.display()
+        );
+    }
     println!(
         "Restored: {} files, {} packs, {} placements",
         payload.files.len(),
@@ -704,17 +706,61 @@ fn persist_restored_config_and_dirs(
     Ok(())
 }
 
-fn replace_file_atomically(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
-    match std::fs::rename(src, dst) {
-        Ok(()) => Ok(()),
-        Err(err) if dst.exists() => {
-            // Windows `std::fs::rename` does not overwrite an existing destination file.
-            let _ = err;
-            std::fs::remove_file(dst)?;
-            std::fs::rename(src, dst)
-        }
-        Err(err) => Err(err),
+/// Sequence of the last index published from an existing database, if it can be read.
+///
+/// A database in use is refused: replacing it would silently discard everything the running
+/// daemon records from then on.
+fn existing_sequence_floor(
+    db_path: &std::path::Path,
+    config: &backdit::config::MetadataConfig,
+) -> Result<Option<u64>> {
+    if !db_path.exists() {
+        return Ok(None);
     }
+    match MetadataDb::open(&db_path.to_path_buf(), config) {
+        Ok(existing) => Ok(existing
+            .last_published_capsule_seq()
+            .ok()
+            .filter(|&seq| seq > 0)),
+        Err(err) => {
+            let err = anyhow::Error::new(err);
+            if super::helpers::is_db_lock_error(&err) {
+                return Err(super::helpers::map_db_lock_error(err, false));
+            }
+            // Unreadable, which is a reason to restore.
+            Ok(None)
+        }
+    }
+}
+
+/// Move the restored database into place and return where the previous one was kept.
+///
+/// The previous database gets a second name first, so `db_path` always exists.
+fn replace_database(
+    staging: &std::path::Path,
+    db_path: &std::path::Path,
+) -> std::io::Result<Option<PathBuf>> {
+    let previous = if db_path.exists() {
+        let previous =
+            db_path.with_extension(format!("redb.before-restore-{}", uuid::Uuid::new_v4()));
+        // exFAT and FAT have no hard links.
+        if std::fs::hard_link(db_path, &previous).is_err()
+            && let Err(err) = std::fs::copy(db_path, &previous)
+        {
+            let _ = std::fs::remove_file(&previous);
+            return Err(err);
+        }
+        Some(previous)
+    } else {
+        None
+    };
+    if let Err(err) = backdit::common::fs::rename_resilient(staging, db_path) {
+        if let Some(previous) = previous {
+            let _ = std::fs::remove_file(previous);
+        }
+        return Err(err);
+    }
+    Ok(previous)
 }
 
 #[cfg(test)]
@@ -759,16 +805,45 @@ mod tests {
         let staging = dir.path().join("metadata.redb.restore-test.tmp");
         std::fs::write(&staging, b"hydrated-db").unwrap();
 
-        replace_file_atomically(&staging, &dst).unwrap();
+        assert_eq!(replace_database(&staging, &dst).unwrap(), None);
         assert!(!staging.exists());
         assert_eq!(std::fs::read(&dst).unwrap(), b"hydrated-db");
 
         // Overwriting an existing metadata.redb also succeeds cleanly on Windows & Unix.
         let staging2 = dir.path().join("metadata.redb.restore-test2.tmp");
         std::fs::write(&staging2, b"hydrated-db-v2").unwrap();
-        replace_file_atomically(&staging2, &dst).unwrap();
+        let previous = replace_database(&staging2, &dst).unwrap().unwrap();
         assert!(!staging2.exists());
         assert_eq!(std::fs::read(&dst).unwrap(), b"hydrated-db-v2");
+        assert_eq!(std::fs::read(previous).unwrap(), b"hydrated-db");
+    }
+
+    #[test]
+    fn failed_replacement_leaves_the_existing_database_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("metadata.redb");
+        std::fs::write(&dst, b"existing").unwrap();
+
+        replace_database(&dir.path().join("missing.tmp"), &dst).unwrap_err();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"existing");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn restore_refuses_a_database_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.redb");
+        let config = BackditConfig::default().metadata;
+        assert_eq!(existing_sequence_floor(&path, &config).unwrap(), None);
+
+        let running = MetadataDb::open(&path, &config).unwrap();
+        let err = existing_sequence_floor(&path, &config).unwrap_err();
+        assert!(err.to_string().contains("Stop the daemon"), "{err:#}");
+        drop(running);
+        assert_eq!(existing_sequence_floor(&path, &config).unwrap(), None);
+
+        std::fs::write(&path, b"damaged").unwrap();
+        assert_eq!(existing_sequence_floor(&path, &config).unwrap(), None);
     }
 
     #[test]
