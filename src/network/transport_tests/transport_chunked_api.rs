@@ -150,3 +150,91 @@ async fn production_api_canceled_waiter_shutdown_restart_resumes_original_source
     .await
     .unwrap();
 }
+
+fn partial_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains(".partial."))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_or_cancelled_restore_leaves_no_decrypted_partial_file() {
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let host = Disk::new(126).launch(true).await;
+        let owner = private_owner_disk(127, &host).launch(true).await;
+        owner_pool(&owner, &host)
+            .await
+            .discover(host.peer())
+            .await
+            .unwrap();
+        let controller = file_controller(&owner).await;
+        let bytes = b"RESTORED_PLAINTEXT_MUST_NOT_LINGER".repeat(200);
+        let input = owner.disk.temp.path().join("partial-source.bin");
+        tokio::fs::write(&input, &bytes).await.unwrap();
+        let file = controller.upload_file(input).await.unwrap();
+        let restores = tempfile::tempdir().unwrap();
+
+        // Every byte restores and verifies, but the final rename cannot replace a folder.
+        let blocked = restores.path().join("blocked");
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(blocked.join("keep.txt"), b"keep").unwrap();
+        assert!(
+            controller
+                .download_file(file, blocked.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            partial_files(restores.path()),
+            Vec::<std::path::PathBuf>::new()
+        );
+        assert_eq!(std::fs::read(blocked.join("keep.txt")).unwrap(), b"keep");
+        let failed = owner
+            .db
+            .list_all_transfers()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.direction == crate::metadata::TransferDirection::Download)
+            .unwrap();
+        assert_eq!(failed.status, crate::metadata::TransferStatus::Failed);
+        assert!(failed.error.is_some());
+
+        // A restore dropped part-way, such as at shutdown, also cleans up. Empty the owner
+        // cache first so that it has to wait for the host.
+        for hash in owner.db.get_shard_hashes_for_chunk(&file, 0).unwrap() {
+            controller.shard_store.delete(&hash).await.unwrap();
+        }
+        let (started_tx, started) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        host.host.test_before_read_reply(move || {
+            let _ = started_tx.send(());
+            held.recv_timeout(Duration::from_secs(60))
+                .map_err(std::io::Error::other)
+        });
+        let output = restores.path().join("cancelled.bin");
+        let restore = tokio::spawn({
+            let controller = controller.clone();
+            let output = output.clone();
+            async move { controller.download_file(file, output).await }
+        });
+        started.await.unwrap();
+        assert!(!restore.is_finished());
+        assert_eq!(partial_files(restores.path()).len(), 1);
+        restore.abort();
+        assert!(restore.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            partial_files(restores.path()),
+            Vec::<std::path::PathBuf>::new()
+        );
+        assert!(!output.exists());
+        release.send(()).unwrap();
+
+        drop(controller);
+        owner.stop().await;
+        host.stop().await;
+    })
+    .await
+    .unwrap();
+}
