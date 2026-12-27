@@ -170,6 +170,83 @@ async fn production_batch_pack_restores_members_after_restart_and_preserves_shar
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sampled_health_check_queues_one_repair_for_a_degraded_pack() {
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let host = Disk::new(146).launch(true).await;
+        let owner = private_owner_disk(147, &host).launch(true).await;
+        owner_pool(&owner, &host)
+            .await
+            .discover(host.peer())
+            .await
+            .unwrap();
+        let controller = file_controller(&owner).await;
+        let src_dir = owner.disk.temp.path().join("health-pack");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let mut builder = crate::controller::packs::PackBuilder::new(&controller)
+            .await
+            .unwrap();
+        for i in 0..3 {
+            let path = src_dir.join(format!("small-{i}.bin"));
+            std::fs::write(&path, b"HEALTH_CHECK_PACK_MEMBER".repeat(100 + i)).unwrap();
+            builder
+                .append_path(&path, format!("small-{i}.bin"))
+                .await
+                .unwrap();
+        }
+        let (mut source, record) = builder.seal(&controller).await.unwrap();
+        let pack_id = record.id;
+        let pack_version = record.pack_version;
+        source.hand_off();
+        controller
+            .upload_pack_file(source.path().to_path_buf(), record)
+            .await
+            .unwrap();
+        let _ = source.settle().await;
+        drop(source);
+        assert_eq!(owner.db.list_files().unwrap().len(), 3);
+
+        let sentinel = crate::sentinel::Sentinel::new(
+            owner.db.clone(),
+            owner.network.handle.clone(),
+            owner.disk.config.clone(),
+        );
+        let now = crate::common::time::unix_timestamp().unwrap();
+
+        // All 14 shards are reachable on the single private host, so nothing needs repair.
+        sentinel
+            .run_sampled_health_check(&mut std::collections::HashSet::new(), now)
+            .await;
+        assert!(owner.db.list_repair_jobs(16).unwrap().is_empty());
+
+        // The host disappears and every shard of the pack becomes stale.
+        owner
+            .db
+            .put_peer(
+                &host.peer().to_bytes(),
+                &crate::metadata::PeerStats {
+                    last_seen: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut queued = std::collections::HashSet::new();
+        sentinel.run_sampled_health_check(&mut queued, now).await;
+
+        let jobs = owner.db.list_repair_jobs(16).unwrap();
+        assert_eq!(jobs.len(), 1, "three members share one pack and one repair");
+        assert_eq!(jobs[0].0.key.file, pack_id);
+        assert_eq!(jobs[0].0.key.version, pack_version);
+        assert_eq!(queued, std::collections::HashSet::from([pack_id]));
+
+        drop(controller);
+        owner.stop().await;
+        host.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_batch_pack_member_limit_splits_without_per_file_objects() {
     use tower::ServiceExt;
     tokio::time::timeout(Duration::from_secs(240), async {
@@ -451,83 +528,6 @@ async fn production_api_batch_pack_failure_retains_prepared_source() {
         }
         drop(controller);
         owner.stop().await;
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sampled_health_check_queues_one_repair_for_a_degraded_pack() {
-    tokio::time::timeout(Duration::from_secs(90), async {
-        let host = Disk::new(146).launch(true).await;
-        let owner = private_owner_disk(147, &host).launch(true).await;
-        owner_pool(&owner, &host)
-            .await
-            .discover(host.peer())
-            .await
-            .unwrap();
-        let controller = file_controller(&owner).await;
-        let src_dir = owner.disk.temp.path().join("health-pack");
-        std::fs::create_dir_all(&src_dir).unwrap();
-        let mut builder = crate::controller::packs::PackBuilder::new(&controller)
-            .await
-            .unwrap();
-        for i in 0..3 {
-            let path = src_dir.join(format!("small-{i}.bin"));
-            std::fs::write(&path, b"HEALTH_CHECK_PACK_MEMBER".repeat(100 + i)).unwrap();
-            builder
-                .append_path(&path, format!("small-{i}.bin"))
-                .await
-                .unwrap();
-        }
-        let (mut source, record) = builder.seal(&controller).await.unwrap();
-        let pack_id = record.id;
-        let pack_version = record.pack_version;
-        source.hand_off();
-        controller
-            .upload_pack_file(source.path().to_path_buf(), record)
-            .await
-            .unwrap();
-        let _ = source.settle().await;
-        drop(source);
-        assert_eq!(owner.db.list_files().unwrap().len(), 3);
-
-        let sentinel = crate::sentinel::Sentinel::new(
-            owner.db.clone(),
-            owner.network.handle.clone(),
-            owner.disk.config.clone(),
-        );
-        let now = crate::common::time::unix_timestamp().unwrap();
-
-        // All 14 shards are reachable on the single private host, so nothing needs repair.
-        sentinel
-            .run_sampled_health_check(&mut std::collections::HashSet::new(), now)
-            .await;
-        assert!(owner.db.list_repair_jobs(16).unwrap().is_empty());
-
-        // The host disappears and every shard of the pack becomes stale.
-        owner
-            .db
-            .put_peer(
-                &host.peer().to_bytes(),
-                &crate::metadata::PeerStats {
-                    last_seen: 1,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let mut queued = std::collections::HashSet::new();
-        sentinel.run_sampled_health_check(&mut queued, now).await;
-
-        let jobs = owner.db.list_repair_jobs(16).unwrap();
-        assert_eq!(jobs.len(), 1, "three members share one pack and one repair");
-        assert_eq!(jobs[0].0.key.file, pack_id);
-        assert_eq!(jobs[0].0.key.version, pack_version);
-        assert_eq!(queued, std::collections::HashSet::from([pack_id]));
-
-        drop(controller);
-        owner.stop().await;
-        host.stop().await;
     })
     .await
     .unwrap();
