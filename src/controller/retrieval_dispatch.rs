@@ -99,7 +99,7 @@ impl Controller {
                 next = requests.next() => next,
                 _ = deadline => {
                     if let Some((token, _)) = stall {
-                        planner.finish(token, false);
+                        planner.stall(token);
                         if let Some(abort) = aborts.remove(&token) { abort.abort(); }
                     }
                     continue;
@@ -108,9 +108,14 @@ impl Controller {
             let Some((token, result)) = next else {
                 break;
             };
+            // Only the stall branch aborts, and it already updated the planner. The
+            // same token may be running again, so leave its new request alone.
+            let Ok(result) = result else {
+                continue;
+            };
             aborts.remove(&token);
             match result {
-                Ok(Ok((index, bytes, guards))) => {
+                Ok((index, bytes, guards)) => {
                     planner.finish(token, true);
                     // Cache validation/publication runs in one owned blocking
                     // producer, retaining the existing buffer and both guards.
@@ -128,7 +133,7 @@ impl Controller {
                         data: bytes,
                     });
                 }
-                Ok(Err(ControllerError::Network(error))) => {
+                Err(ControllerError::Network(error)) => {
                     planner.finish(token, false);
                     match error {
                         NetworkError::ChannelClosed | NetworkError::Shutdown(_) => {
@@ -141,10 +146,7 @@ impl Controller {
                         _ => {}
                     }
                 }
-                Ok(Err(error)) => return Err(error),
-                Err(_) => {
-                    planner.finish(token, false);
-                }
+                Err(error) => return Err(error),
             }
         }
         // Dropping unresolved waiters stops surplus requests. Owned producers
