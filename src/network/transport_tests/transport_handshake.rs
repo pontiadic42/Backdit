@@ -311,7 +311,7 @@ async fn exercise(tcp: bool) {
     ));
     assert!(matches!(
         client.get_verified(&receipt, hash).await,
-        Err(NetworkError::PlacementRejected(RemoteError::NotFound))
+        Err(NetworkError::PlacementRejected(RemoteError::Evicted))
     ));
     assert_eq!(host.objects.usage().await.unwrap().object_count, 0);
     let stats = owner

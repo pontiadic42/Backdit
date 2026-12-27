@@ -465,7 +465,7 @@ async fn durable_host_store_get_audit_delete_and_retry_use_owner_bound_receipts(
             RequestOperation::Get { placement: id },
         )
         .await,
-        RemoteError::NotFound,
+        RemoteError::Evicted,
     );
     f.workers.drain(Duration::from_secs(5)).await.unwrap();
     f.service.metadata.shutdown().unwrap();

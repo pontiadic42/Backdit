@@ -442,7 +442,14 @@ impl HostService {
                 {
                     return Err(denied());
                 }
-                if record.state == HostedPlacementState::Evicted {
+                // An owner that went back to an older copy of its database or file list still asks
+                // for pieces it had deleted. `NotFound` would make it ban us for losing them.
+                if matches!(
+                    record.state,
+                    HostedPlacementState::Evicted
+                        | HostedPlacementState::Deleted
+                        | HostedPlacementState::DeletePending
+                ) {
                     return Ok((
                         session,
                         ResponseOperation::Error {
