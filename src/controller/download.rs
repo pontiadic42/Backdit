@@ -22,9 +22,13 @@ struct PartialRestore(Option<PathBuf>);
 
 impl PartialRestore {
     /// Move the finished file to `dest`; on failure the drop still deletes it.
-    fn persist(mut self, dest: &Path) -> std::io::Result<()> {
+    fn persist(mut self, dest: &Path, replace: bool) -> std::io::Result<()> {
         if let Some(path) = &self.0 {
-            crate::common::fs::persist_temp_file(path, dest)?;
+            if replace {
+                crate::common::fs::persist_temp_file(path, dest)?;
+            } else {
+                crate::common::fs::persist_new_file(path, dest)?;
+            }
         }
         self.0 = None;
         Ok(())
@@ -43,11 +47,33 @@ impl Drop for PartialRestore {
 }
 
 impl Controller {
-    /// Download a file from the network.
+    /// Download a file from the network, replacing any file at `output_path`.
     pub async fn download_file(
         &self,
         file_id: Uuid,
         output_path: PathBuf,
+    ) -> Result<(), ControllerError> {
+        self.download(file_id, output_path, true).await
+    }
+
+    /// Download a file from the network, but fail if anything exists at `output_path`,
+    /// including a file that appeared while the download was running.
+    pub async fn download_new_file(
+        &self,
+        file_id: Uuid,
+        output_path: PathBuf,
+    ) -> Result<(), ControllerError> {
+        if tokio::fs::symlink_metadata(&output_path).await.is_ok() {
+            return Err(crate::common::fs::already_exists(&output_path).into());
+        }
+        self.download(file_id, output_path, false).await
+    }
+
+    async fn download(
+        &self,
+        file_id: Uuid,
+        output_path: PathBuf,
+        replace: bool,
     ) -> Result<(), ControllerError> {
         // Load file manifest
         let file_manifest = self.db.get_file(&file_id)?;
@@ -105,7 +131,13 @@ impl Controller {
         pb.set_style(style);
 
         if let Err(e) = self
-            .restore_to_file(&file_manifest, num_chunks, &output_path, &mut transfer, &pb)
+            .restore_to_file(
+                &file_manifest,
+                num_chunks,
+                (&output_path, replace),
+                &mut transfer,
+                &pb,
+            )
             .await
         {
             transfer.status = TransferStatus::Failed;
@@ -149,12 +181,13 @@ impl Controller {
         Ok(())
     }
 
-    /// Fetch, decrypt and verify every chunk, then move the finished file to `output_path`.
+    /// Fetch, decrypt and verify every chunk, then move the finished file to `output_path`,
+    /// replacing an existing file there only if `replace` is set.
     async fn restore_to_file(
         &self,
         file_manifest: &FileManifest,
         num_chunks: u32,
-        output_path: &Path,
+        (output_path, replace): (&Path, bool),
         transfer: &mut TransferProgress,
         pb: &ProgressBar,
     ) -> Result<(), ControllerError> {
@@ -233,7 +266,7 @@ impl Controller {
         // Finalize: rename temp into place.
         // Use blocking std::fs for Windows-safe replacement semantics.
         let output_path = output_path.to_path_buf();
-        tokio::task::spawn_blocking(move || partial.persist(&output_path))
+        tokio::task::spawn_blocking(move || partial.persist(&output_path, replace))
             .await
             .map_err(|e| {
                 ControllerError::Internal(format!("download finalize task failed: {}", e))

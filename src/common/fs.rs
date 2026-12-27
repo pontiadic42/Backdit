@@ -282,6 +282,30 @@ where
     }
 }
 
+/// Like [`persist_temp_file`], but fails with `AlreadyExists` instead of replacing `dest`.
+pub fn persist_new_file(tmp: &Path, dest: &Path) -> io::Result<()> {
+    // Claiming the name with an empty file is atomic on every filesystem, unlike
+    // checking first or hard links, which FAT and exFAT lack.
+    let claimed = OpenOptions::new().write(true).create_new(true).open(dest);
+    drop(claimed.map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            already_exists(dest)
+        } else {
+            error
+        }
+    })?);
+    persist_temp_file(tmp, dest).inspect_err(|_| {
+        let _ = remove_file_resilient(dest);
+    })
+}
+
+pub(crate) fn already_exists(dest: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("a file already exists at {}", dest.display()),
+    )
+}
+
 /// Remove a file with bounded retry on Windows sharing violations.
 pub fn remove_file_resilient(path: &Path) -> io::Result<()> {
     retry_fs_sharing_violation(|| std::fs::remove_file(path))
@@ -383,6 +407,23 @@ mod tests {
         std::fs::write(&path, b"old").unwrap();
         atomic_write(&path, b"new", None).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn persist_new_file_never_replaces_a_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("out.partial");
+        let dest = dir.path().join("out.bin");
+        std::fs::write(&tmp, b"new").unwrap();
+        persist_new_file(&tmp, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        assert!(!tmp.exists());
+
+        std::fs::write(&tmp, b"newer").unwrap();
+        let error = persist_new_file(&tmp, &dest).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        assert!(tmp.exists());
     }
 
     #[test]

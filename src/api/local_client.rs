@@ -712,7 +712,11 @@ impl DaemonClient {
         file.sync_all().await?;
         drop(file);
 
-        crate::common::fs::persist_temp_file(&temp_path, &abs)?;
+        if overwrite {
+            crate::common::fs::persist_temp_file(&temp_path, &abs)?;
+        } else {
+            crate::common::fs::persist_new_file(&temp_path, &abs)?;
+        }
         cleanup.0 = None;
         on_progress(100.0);
         Ok(TransferOutcome::Completed {

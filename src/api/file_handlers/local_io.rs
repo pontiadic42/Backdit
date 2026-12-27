@@ -557,7 +557,13 @@ pub async fn download_local(
 
     let display_dest = dest_path.to_string_lossy().into_owned();
     state.workers.spawn(async move {
-        if let Err(error) = controller.download_file(uuid, dest_path.clone()).await {
+        // The check above is long past by the time a large restore finishes.
+        let restored = if overwrite {
+            controller.download_file(uuid, dest_path.clone()).await
+        } else {
+            controller.download_new_file(uuid, dest_path.clone()).await
+        };
+        if let Err(error) = restored {
             tracing::warn!(
                 file_id = %uuid,
                 destination = %dest_path.display(),
