@@ -82,6 +82,33 @@ impl Drop for Reservation {
     }
 }
 
+/// Set at startup when this process cannot lock `MAX_PROTECTED_BYTES`; holds what it can lock.
+static LOW_LOCK_LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// Raise the limit on locked memory as far as this user may, and return advice if it is still
+/// too low. Without enough of it, backups, restores and hosting fail on larger pieces.
+pub fn prepare_lock_limit() -> Option<String> {
+    let limit = platform::raise_lock_limit()?;
+    let limit = *LOW_LOCK_LIMIT.get_or_init(|| limit);
+    Some(format!("{}.", low_limit_message(limit)))
+}
+
+/// Text for an operation that did not get the memory it needs.
+pub(crate) fn unavailable_message() -> String {
+    LOW_LOCK_LIMIT.get().map_or_else(
+        || "Placement resources temporarily unavailable".into(),
+        |limit| low_limit_message(*limit),
+    )
+}
+
+fn low_limit_message(limit: u64) -> String {
+    format!(
+        "Backdit may lock only {} KiB of memory but needs {} MiB, so backups, restores and hosting can fail. Raise this user's memlock limit, see \"Linux locked memory\" in docs/QUICKSTART.md",
+        limit / 1024,
+        MAX_PROTECTED_BYTES / (1024 * 1024)
+    )
+}
+
 pub struct LockedBuffer {
     ptr: NonNull<u8>,
     len: usize,
@@ -271,6 +298,9 @@ mod platform {
         Threading::{GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize},
     };
     static WORKING_SET: Mutex<()> = Mutex::new(());
+    pub fn raise_lock_limit() -> Option<u64> {
+        None
+    }
     pub fn page_size() -> io::Result<usize> {
         let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
         // The OS initializes the output structure synchronously.
@@ -500,6 +530,53 @@ mod platform {
         }
         Ok(page as usize)
     }
+    /// Returns the limit in bytes if this process still cannot lock `MAX_PROTECTED_BYTES`.
+    pub fn raise_lock_limit() -> Option<u64> {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } != 0 {
+            return None;
+        }
+        if limit.rlim_cur < limit.rlim_max {
+            let raised = libc::rlimit {
+                rlim_cur: limit.rlim_max,
+                rlim_max: limit.rlim_max,
+            };
+            if unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &raised) } == 0 {
+                limit = raised;
+            }
+        }
+        #[allow(clippy::unnecessary_cast)] // The type differs between platforms.
+        let bytes = limit.rlim_cur as u64;
+        (bytes < MAX_PROTECTED_BYTES as u64 && !can_lock_everything()).then_some(bytes)
+    }
+    /// The limit does not apply to privileged processes, so try it. Pages are locked only once
+    /// they are used, so this takes no memory.
+    #[cfg(target_os = "linux")]
+    fn can_lock_everything() -> bool {
+        unsafe {
+            let raw = libc::mmap(
+                std::ptr::null_mut(),
+                MAX_PROTECTED_BYTES,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE,
+                -1,
+                0,
+            );
+            if raw == libc::MAP_FAILED {
+                return false;
+            }
+            let locked = libc::mlock2(raw, MAX_PROTECTED_BYTES, libc::MLOCK_ONFAULT) == 0;
+            libc::munmap(raw, MAX_PROTECTED_BYTES);
+            locked
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn can_lock_everything() -> bool {
+        false
+    }
     pub fn allocate(len: usize, _reserved: usize) -> io::Result<NonNull<u8>> {
         let raw = unsafe {
             libc::mmap(
@@ -554,6 +631,9 @@ mod platform {
             "Memory locking is unavailable",
         ))
     }
+    pub fn raise_lock_limit() -> Option<u64> {
+        None
+    }
     pub fn allocate(_: usize, _: usize) -> io::Result<NonNull<u8>> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -574,6 +654,13 @@ mod tests {
         buffer.wipe();
         assert!(buffer.as_slice().iter().all(|b| *b == 0));
         assert!(LockedBuffer::new(MAX_BUFFER_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn low_lock_limit_message_names_both_sizes() {
+        let message = low_limit_message(8 * 1024 * 1024);
+        assert!(message.contains("only 8192 KiB"));
+        assert!(message.contains("needs 128 MiB"));
     }
 
     #[test]
