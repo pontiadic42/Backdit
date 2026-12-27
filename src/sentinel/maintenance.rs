@@ -438,7 +438,7 @@ impl Sentinel {
     ///
     /// Uses the canonical `compute_file_health()` function for consistent health
     /// computation across all code paths.
-    pub(super) async fn run_sampled_health_check(
+    pub(crate) async fn run_sampled_health_check(
         &self,
         repairs_queued: &mut HashSet<uuid::Uuid>,
         now: u64,
@@ -457,8 +457,23 @@ impl Sentinel {
 
         let mut files_checked = 0usize;
         let mut degraded_found = 0usize;
+        let mut packs_checked: HashSet<uuid::Uuid> = HashSet::new();
 
         for file in files {
+            // Small files share a pack, and only the pack has shards and a backup intent.
+            // Check and repair each pack once, however many of its members are listed.
+            let file = match self.db.get_storage_manifest(file.id) {
+                Ok(stored) => stored,
+                Err(error) => {
+                    warn!(file_id = %file.id, %error, "Skipping file with invalid storage records in health check");
+                    continue;
+                }
+            };
+            if file.storage == crate::metadata::FileStorage::PackData
+                && !packs_checked.insert(file.id)
+            {
+                continue;
+            }
             if self.db.is_backup_deleting(file.id).unwrap_or(false) {
                 continue;
             }
