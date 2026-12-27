@@ -139,11 +139,13 @@ async fn fourteen_hosts(first: u8, owner: &Node) -> Vec<Node> {
 
 async fn meet(owner: &Node, hosts: &[Node]) {
     for host in hosts {
-        owner_pool(owner, host)
-            .await
-            .discover(host.peer())
-            .await
-            .unwrap();
+        // The connection from before a restart may not have been closed yet.
+        let mut attempts = 0;
+        while let Err(error) = owner_pool(owner, host).await.discover(host.peer()).await {
+            attempts += 1;
+            assert!(attempts < 20, "{error}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
 }
 
