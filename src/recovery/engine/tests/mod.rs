@@ -14,6 +14,8 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 
+mod tests_held;
+
 fn test_identity(seed: u16, now: u64) -> Arc<IdentityBundle> {
     let mut entropy = [0u8; 32];
     entropy[0..2].copy_from_slice(&seed.to_le_bytes());
