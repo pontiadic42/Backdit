@@ -209,7 +209,7 @@ impl PlacementStreams {
             peer,
             request,
             revocations,
-            sender,
+            mut sender,
         } = operation;
         if sender.is_closed() {
             return;
@@ -238,6 +238,7 @@ impl PlacementStreams {
         let mut control = self.control.clone();
         let counters = self.counters.clone();
         let cpu = self.cpu.clone();
+        let is_read = matches!(request.control.body, protocol::RequestOperation::Get { .. });
         self.jobs.push(Box::pin(async move {
             let exchange = async {
                 let mut lease = if let Some(cached) = cached {
@@ -286,6 +287,9 @@ impl PlacementStreams {
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(NetworkError::ChannelClosed),
+                // Nobody wants this piece any more. Closing the stream stops the host from
+                // sending the rest of it over a connection that other pieces need.
+                _ = sender.closed(), if is_read => Err(NetworkError::ChannelClosed),
                 result = tokio::time::timeout(EXCHANGE_TIMEOUT, exchange) => {
                     result.unwrap_or_else(|_| Err(NetworkError::PeerUnreachable("Placement stream deadline exceeded".into())))
                 }

@@ -1,4 +1,17 @@
 use super::*;
+use crate::network::NetworkError;
+
+/// Reach the host before it takes a turn on the owner's connection, so that an offline host does
+/// not hold up the others. Any other problem is left to the transfer, which knows how to retry.
+pub(super) async fn connect(client: &PlacementClient) -> Result<(), NetworkError> {
+    match client.authenticate().await {
+        Err(NetworkError::PeerUnreachable(_)) => match client.authenticate().await {
+            Err(error @ NetworkError::PeerUnreachable(_)) => Err(error),
+            _ => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
 
 impl OwnerTransfers {
     pub(super) async fn prepare_verified_operation(
@@ -176,11 +189,18 @@ impl OwnerTransfers {
             .receipt
             .as_ref()
             .ok_or_else(|| invalid("Owner receipt is missing"))?;
-        let started = std::time::Instant::now();
-        if let Some(notify) = started_notify {
-            notify(started);
-        }
+        let mut started = std::time::Instant::now();
+        let notify = |at| {
+            if let Some(notify) = &started_notify {
+                notify(at);
+            }
+        };
+        notify(Some(started));
         let result = async {
+            let client = self.client(&placement).await?;
+            connect(&client).await?;
+            // Waiting for the owner's own connection or bandwidth limit is not the host being slow.
+            notify(None);
             if let Some(bw) = &self.bandwidth {
                 let now = crate::common::time::unix_timestamp().unwrap_or(0);
                 let bw_cfg = self
@@ -203,10 +223,20 @@ impl OwnerTransfers {
                         .await;
                 }
             }
-            self.client(&placement)
-                .await?
+            let turn = self.downloads.turn(receipt.sealed_size).await;
+            if let Some(expected) = self.downloads.expected() {
+                self.retrieval_quality
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .expect_transfers_to_take(expected);
+            }
+            started = std::time::Instant::now();
+            notify(Some(started));
+            let retrieved = client
                 .get_verified_retained(receipt, placement.source_hash, (slot, lease))
-                .await
+                .await;
+            turn.finish(retrieved.is_ok());
+            retrieved
                 .inspect(|_| {
                     if background {
                         crate::metrics::add_peer_download_bytes(receipt.sealed_size);
