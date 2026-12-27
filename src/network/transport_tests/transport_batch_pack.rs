@@ -1059,3 +1059,27 @@ async fn production_incomplete_local_folder_backup_is_listed_as_failed() {
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_direct_backup_keeps_a_long_file_name() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let host = Disk::new(151).launch(true).await;
+        let owner = private_owner_disk(152, &host).launch(true).await;
+        owner_pool(&owner, &host)
+            .await
+            .discover(host.peer())
+            .await
+            .unwrap();
+        let controller = file_controller(&owner).await;
+        let name = format!("{}.tar.gz", "n".repeat(200));
+        let input = owner.disk.temp.path().join(&name);
+        std::fs::write(&input, b"long name").unwrap();
+        let file = controller.upload_file(input).await.unwrap();
+        assert_eq!(owner.db.get_file(&file).unwrap().name, name);
+        drop(controller);
+        owner.stop().await;
+        host.stop().await;
+    })
+    .await
+    .unwrap();
+}

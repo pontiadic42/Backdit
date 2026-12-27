@@ -502,7 +502,7 @@ impl DaemonClient {
         let name = abs
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .filter(|n| n.chars().count() <= 150);
+            .filter(|n| n.len() <= crate::controller::upload::MAX_STORED_NAME_BYTES);
         let query = TransferQuery {
             direction: "upload",
             transfer_id: accepted["transfer_id"].as_str().map(str::to_owned),
