@@ -12,7 +12,7 @@ pub enum NetworkError {
     #[error("Placement ciphertext or receipt is corrupt")]
     CorruptedPlacement,
 
-    #[error("Placement resources temporarily unavailable")]
+    #[error("{}", crate::storage::memory::unavailable_message())]
     ResourceUnavailable,
 
     #[error("Remote placement operation rejected: {0}")]
