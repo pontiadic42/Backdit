@@ -701,3 +701,26 @@ async fn cancel_transfer_cleans_up_paused_upload_intent_and_record() {
     let _ = workers.shutdown(std::time::Duration::from_secs(2)).await;
     db.shutdown().unwrap();
 }
+
+#[tokio::test]
+async fn recovery_index_is_published_while_files_keep_finishing() {
+    use std::time::Duration;
+    let debounce = std::sync::Arc::new(super::RecoveryDebounce::default());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let busy = debounce.clone();
+    let backup = tokio::spawn(async move {
+        loop {
+            busy.notify.notify_one();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let start = std::time::Instant::now();
+    let settled = tokio::time::timeout(
+        Duration::from_secs(20),
+        debounce.settle(Duration::from_secs(2), Duration::from_secs(3), &cancel),
+    )
+    .await;
+    backup.abort();
+    assert!(settled.expect("a long backup must not hold back the index"));
+    assert!(start.elapsed() >= Duration::from_secs(3));
+}
