@@ -161,7 +161,8 @@ pub async fn start_placement_network_runtime(
     let now = super::protocol::wire::current_time()
         .map_err(|_| NetworkError::Protocol("Invalid system clock".into()))?;
     identity
-        .certificate()
+        .valid_certificate(now)
+        .map_err(|_| NetworkError::Protocol("Invalid local device authorization".into()))?
         .authorize(
             identity.account().account_id(),
             keypair.public().to_peer_id(),
