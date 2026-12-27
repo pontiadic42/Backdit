@@ -241,6 +241,8 @@ pub struct HostService {
     pub(super) identity: Arc<IdentityBundle>,
     pub(super) metadata: Arc<MetadataDb>,
     pub(super) objects: HostedObjectStore,
+    /// Most recorded pieces were already gone when this node started.
+    drive_lost_at_open: bool,
     pub(super) admission: Arc<Admission>,
     workers: WorkerSet,
     pub(super) cpu: PlacementCpu,
@@ -298,6 +300,25 @@ impl HostService {
             .await
             .map_err(|_| invalid())?
             .map_err(metadata_error)?;
+        let db = metadata.clone();
+        let recorded = workers
+            .spawn_blocking(move || db.list_hosted_placements())
+            .await
+            .map_err(|_| invalid())?
+            .map_err(metadata_error)?
+            .iter()
+            .filter(|record| record.state == HostedPlacementState::Committed)
+            .count() as u64;
+        let present = objects.usage().await.map_err(object_error)?.object_count;
+        let drive_lost_at_open = present < recorded.div_ceil(2);
+        if drive_lost_at_open {
+            tracing::error!(
+                recorded,
+                present,
+                root = %objects.root().display(),
+                "Most hosted pieces are missing; is the hosting drive connected?"
+            );
+        }
         let admission = Arc::new(Admission::with_max_ready_sessions(
             identity.account().account_id(),
             revocations,
@@ -307,6 +328,7 @@ impl HostService {
             identity,
             metadata,
             objects,
+            drive_lost_at_open,
             admission,
             cpu: PlacementCpu::with_workers(workers.clone()),
             workers,
@@ -324,6 +346,12 @@ impl HostService {
     pub async fn set_network_handle(self: &Arc<Self>, handle: crate::network::NetworkHandle) {
         *self.network.write().await = Some(handle);
         self.spawn_capsule_reprovider(DEFAULT_CAPSULE_REPROVIDE_INTERVAL);
+    }
+
+    /// Whether a missing piece is explained by a lost or unplugged hosting drive rather than
+    /// by that one piece having been dropped.
+    pub(super) async fn hosting_drive_lost(&self) -> bool {
+        self.drive_lost_at_open || !self.objects.is_attached().await
     }
 
     pub(crate) fn is_zero_storage(&self) -> bool {

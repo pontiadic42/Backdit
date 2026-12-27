@@ -33,10 +33,12 @@ mod tests;
 pub use object::SealedHostedObject;
 pub(in crate::storage) use reconcile::sync_directory;
 use reconcile::{
-    TempFile, check_admission, object_path, read_object, reconcile, reject_symlink, usage,
+    TempFile, check_admission, object_path, read_object, reconcile, reject_symlink,
+    require_attached, root_is_attached, usage,
 };
 
 const MAGIC: &[u8; 8] = b"BKDTHOST";
+const STORE_KIND: &[u8] = b"backdit/hosted";
 const VERSION: u16 = 2;
 const CHECKSUM_OFFSET: usize = 8 + 2 + 32 + 32 + 32 + 8 + 32 + 32;
 const HEADER_BYTES: usize = CHECKSUM_OFFSET + 32;
@@ -138,7 +140,7 @@ impl HostedObjectStore {
                     .truncate(false)
                     .open(lock_path)?;
                 lock.try_lock_exclusive()?;
-                super::claim_root(&root, b"backdit/hosted")?;
+                super::claim_root(&root, STORE_KIND)?;
                 let codec = super::outer::DiskCodec::open(&root, &config.active().storage)?;
                 let inventory = reconcile(&root, &codec)?;
                 Ok::<_, HostedStorageError>(Arc::new(Inner {
@@ -173,6 +175,15 @@ impl HostedObjectStore {
             .physical_available_override
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = avail;
+    }
+    /// False when the hosting folder no longer holds this store, for example because its
+    /// drive was unplugged and only an empty mount point (or nothing) is left.
+    pub(crate) async fn is_attached(&self) -> bool {
+        let inner = self.inner.clone();
+        self.workers
+            .spawn_blocking(move || root_is_attached(&inner.root))
+            .await
+            .unwrap_or(true)
     }
     pub fn root(&self) -> &Path {
         &self.inner.root
@@ -235,6 +246,7 @@ impl HostedObjectStore {
                 let parent = path.parent().ok_or(HostedStorageError::InvalidObject(
                     "missing object parent directory",
                 ))?;
+                require_attached(&inner.root)?;
                 fs::create_dir_all(parent)?;
                 reject_symlink(parent)?;
                 let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
@@ -433,6 +445,7 @@ impl HostedObjectStore {
                 let mut inventory = inner.inventory.lock().unwrap_or_else(|e| e.into_inner());
                 let status = usage(&inner, &inventory)?;
 
+                require_attached(&inner.root)?;
                 let capsules_dir = inner.root.join("capsules");
                 fs::create_dir_all(&capsules_dir)?;
                 let path = capsules_dir.join(&filename);
