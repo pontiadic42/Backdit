@@ -274,6 +274,57 @@ impl Controller {
     }
 
     pub async fn resume_upload(&self, id: Uuid) -> Result<Uuid, ControllerError> {
+        let transfer = self
+            .metadata_work(move |db| db.get_transfer(&id))
+            .await?
+            .ok_or_else(|| MetadataError::InvalidRecord("Upload transfer is missing".into()))?;
+        let mut source = match transfer.source_path {
+            Some(path) => self
+                .upload_sources
+                .acquire(Path::new(&path))
+                .await
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::WouldBlock {
+                        ControllerError::TransferBusy
+                    } else {
+                        error.into()
+                    }
+                })?,
+            None => None,
+        };
+        let result = self.resume_upload_source(id).await;
+        if let Some(source) = source.as_mut()
+            && let Err(error) = source.settle().await
+        {
+            tracing::warn!(%error, "Owner source retained after uncertain cleanup");
+        }
+        result
+    }
+
+    /// Delete the staged copy of an upload that no longer has a transfer, freeing its slot.
+    async fn release_cancelled_source(&self, path: &Path) {
+        for _ in 0..40 {
+            match self.upload_sources.acquire(path).await {
+                Ok(Some(mut source)) => {
+                    if let Err(error) = source.settle().await {
+                        tracing::warn!(%error, "Owner source retained after uncertain cleanup");
+                    }
+                    return;
+                }
+                Ok(None) => return,
+                // The cancelled upload is still letting go of its source.
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Could not release the cancelled upload source");
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn resume_upload_source(&self, id: Uuid) -> Result<Uuid, ControllerError> {
         self.check_transfer_running()?;
         let _driver = self.upload_driver(id)?;
         let mut transfer = self
@@ -497,6 +548,11 @@ impl Controller {
         }
         self.metadata_work(move |db| db.delete_transfer(&id))
             .await?;
+        if latest.direction == TransferDirection::Upload
+            && let Some(path) = latest.source_path
+        {
+            self.release_cancelled_source(Path::new(&path)).await;
+        }
         Ok(())
     }
 

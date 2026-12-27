@@ -409,6 +409,76 @@ async fn production_batch_pack_lost_waiter_restart_resumes_original_members_and_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_batch_pack_cancel_and_resume_free_the_staged_copy() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let host = Disk::new(179).launch(true).await;
+        let owner = private_owner_disk(180, &host).launch(true).await;
+        let controller = file_controller(&owner).await;
+        let original = owner.disk.temp.path().join("original.bin");
+        std::fs::write(&original, b"staged").unwrap();
+        let mut paused = Vec::new();
+        // No host is known yet, so every pack pauses and keeps its staged copy.
+        for _ in 0..2 {
+            let mut builder = crate::controller::packs::PackBuilder::new(&controller)
+                .await
+                .unwrap();
+            builder
+                .append_path(&original, "original.bin".into())
+                .await
+                .unwrap();
+            let (mut staged, record) = builder.seal(&controller).await.unwrap();
+            staged.hand_off();
+            let path = staged.path().to_path_buf();
+            assert!(
+                controller
+                    .upload_pack_file(path.clone(), record)
+                    .await
+                    .is_err()
+            );
+            let _ = staged.settle().await;
+            drop(staged);
+            assert!(path.is_file());
+            let transfer = owner
+                .db
+                .list_all_transfers()
+                .unwrap()
+                .into_iter()
+                .find(|t| t.source_path.as_deref() == path.to_str())
+                .unwrap();
+            paused.push((transfer.id, path));
+        }
+        let freed = |path: std::path::PathBuf| async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while path.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok()
+        };
+
+        let (cancelled, path) = paused.pop().unwrap();
+        controller.cancel_transfer(cancelled).await.unwrap();
+        assert!(freed(path).await, "a cancelled pack must free its slot");
+
+        owner_pool(&owner, &host)
+            .await
+            .discover(host.peer())
+            .await
+            .unwrap();
+        let (resumed, path) = paused.pop().unwrap();
+        controller.resume_upload(resumed).await.unwrap();
+        assert!(freed(path).await, "a resumed pack must free its slot");
+        assert_eq!(owner.db.list_files().unwrap().len(), 1);
+        drop(controller);
+        owner.stop().await;
+        host.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_api_batch_pack_failure_retains_prepared_source() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let owner = Disk::new(123).launch(false).await;
