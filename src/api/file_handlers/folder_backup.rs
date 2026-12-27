@@ -79,15 +79,23 @@ fn load<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<T> {
     Ok(serde_json::from_slice(&std::fs::read(path)?)?)
 }
 
-/// Continue the folder backups that were cut short when Backdit last stopped.
-pub async fn resume_folder_backups(controller: &Controller, stop: &CancellationToken) {
-    let Ok(entries) = std::fs::read_dir(jobs_dir(controller)) else {
-        return;
-    };
-    let jobs: Vec<_> = entries
+/// The folder backups that were cut short when Backdit last stopped. Call this before new ones
+/// can start: those are already running and would be backed up twice.
+pub fn interrupted_folder_backups(controller: &Controller) -> Vec<PathBuf> {
+    std::fs::read_dir(jobs_dir(controller))
+        .into_iter()
+        .flatten()
         .filter_map(|entry| Some(entry.ok()?.path()))
         .filter(|path| path.extension().is_some_and(|extension| extension == "job"))
-        .collect();
+        .collect()
+}
+
+/// Continue the backups found by [`interrupted_folder_backups`].
+pub async fn resume_folder_backups(
+    controller: &Controller,
+    jobs: Vec<PathBuf>,
+    stop: &CancellationToken,
+) {
     if jobs.is_empty() {
         return;
     }

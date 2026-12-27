@@ -370,7 +370,7 @@ async fn store_segment_erasure_coded_staged(
 /// Hosts keep only the capsule with the highest sequence, and sequences follow the clock, so
 /// whichever computer publishes last would replace the other's list of files. Hosts that do not
 /// answer in time are skipped: this protects the index without making them a requirement.
-async fn refuse_to_replace_newer_index(
+pub(super) async fn refuse_to_replace_newer_index(
     identity: &IdentityBundle,
     metadata: &MetadataDb,
     network: &NetworkHandle,
@@ -444,7 +444,7 @@ async fn refuse_to_replace_newer_index(
     }
 }
 
-fn build_root_body(
+pub(super) fn build_root_body(
     owner: AccountId,
     sequence: u64,
     timestamp: u64,
@@ -559,7 +559,8 @@ pub async fn publish_recovery_capsule_with_config(
     prev_sequence: u64,
     publish_cfg: RecoveryPublishConfig,
 ) -> Result<u64, RecoveryError> {
-    publish_recovery_capsule_internal(
+    let replace_newer = publish_cfg.replace_newer_index;
+    let result = publish_recovery_capsule_internal(
         identity,
         metadata,
         network,
@@ -570,7 +571,29 @@ pub async fn publish_recovery_capsule_with_config(
         #[cfg(test)]
         None,
     )
+    .await;
+    let Err(error @ RecoveryError::InsufficientCreditOrHosts { .. }) = result else {
+        return result;
+    };
+    match super::inline::publish_inline_root(
+        identity,
+        metadata,
+        network,
+        clients,
+        target_hosts,
+        replace_newer,
+    )
     .await
+    {
+        Ok(sequence) => {
+            info!(%error, sequence, "Published the recovery index inside its root instead");
+            Ok(sequence)
+        }
+        Err(inline_error) => {
+            warn!(error = %inline_error, "Could not publish the recovery index inside its root");
+            Err(error)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

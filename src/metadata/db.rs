@@ -86,6 +86,8 @@ pub struct MetadataDb {
         Mutex<std::collections::HashMap<crate::account::AccountId, (u64, u64)>>,
 }
 
+const INLINE_INDEX_KEY: &[u8] = b"recovery_inline_index_published";
+
 impl MetadataDb {
     /// Open or create the database at the specified path.
     pub fn open(path: &PathBuf, config: &MetadataConfig) -> Result<Self, MetadataError> {
@@ -447,6 +449,23 @@ impl MetadataDb {
         Ok(())
     }
 
+    /// Remember which version of the catalog was last published inside the recovery root, and when.
+    pub(crate) fn set_inline_index_published(
+        &self,
+        generation: u64,
+        at: u64,
+    ) -> Result<(), MetadataError> {
+        let write_txn = self.begin_write_critical()?;
+        {
+            let mut table = write_txn.open_table(TABLE_STORAGE_METRICS)?;
+            let mut value = generation.to_be_bytes().to_vec();
+            value.extend(at.to_be_bytes());
+            table.insert(INLINE_INDEX_KEY, value.as_slice())?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
     /// Number of recovery index parts missing from this catalog, or `0` if it is complete.
     pub fn missing_recovery_parts(&self) -> Result<u32, MetadataError> {
         let read_txn = self.db.begin_read()?;
@@ -460,6 +479,16 @@ impl MetadataDb {
             })
             .transpose()
             .map(Option::unwrap_or_default)
+    }
+
+    /// The catalog version and time saved by [`Self::set_inline_index_published`].
+    pub(crate) fn inline_index_published(&self) -> Result<Option<(u64, u64)>, MetadataError> {
+        let table = self.db.begin_read()?.open_table(TABLE_STORAGE_METRICS)?;
+        Ok(table.get(INLINE_INDEX_KEY)?.and_then(|value| {
+            let (generation, at) = value.value().split_first_chunk::<8>()?;
+            let at: [u8; 8] = at.try_into().ok()?;
+            Some((u64::from_be_bytes(*generation), u64::from_be_bytes(at)))
+        }))
     }
 
     /// Persist the sequence number of the last successfully published Recovery Capsule.

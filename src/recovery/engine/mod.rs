@@ -9,6 +9,7 @@
 mod compact;
 mod discover;
 mod export;
+mod inline;
 mod publish;
 mod restore;
 
@@ -182,7 +183,8 @@ impl ReplicaCandidateCursor {
     ) -> Self {
         let mut excluded_peers = network.zero_storage_peers().await;
         excluded_peers.extend(pool.bootstrap_only_peers());
-        excluded_peers.extend(pool.insufficient_credit_peers());
+        let credit_banned = pool.insufficient_credit_peers();
+        excluded_peers.extend(&credit_banned);
         let mut pool_closed_peers = network.pool_closed_peers().await;
         pool_closed_peers.extend(pool.pool_closed_peers());
         let candidates = prioritize_replica_candidates_filtered(
@@ -200,6 +202,24 @@ impl ReplicaCandidateCursor {
             distinct_hosts: Vec::new(),
         };
         cursor.fill_until(pool, network, limit, TOTAL_SHARDS).await;
+        // Hosts without credit for more pieces still keep a copy of the root.
+        let root_only: Vec<PeerId> = target_hosts
+            .iter()
+            .copied()
+            .filter(|peer| credit_banned.contains(peer))
+            .take(limit.saturating_sub(cursor.replica_clients.len()))
+            .collect();
+        let clients: Vec<_> = stream::iter(
+            root_only
+                .into_iter()
+                .map(|peer| pool.discover_for_recovery_root(peer)),
+        )
+        .buffer_unordered(CAPSULE_PUBLISH_CONCURRENCY)
+        .collect()
+        .await;
+        cursor
+            .replica_clients
+            .extend(clients.into_iter().filter_map(Result::ok));
         cursor
     }
 
