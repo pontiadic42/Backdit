@@ -134,8 +134,47 @@ pub(super) async fn cleanup_pending_recovery_retirements_with_pool(
     Ok(cleaned)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotAudit {
+    Healthy,
+    /// No answer, or a temporary refusal. The shard may still be there.
+    Unreachable,
+    /// The host is banned, no longer has the shard, or returned a corrupt one.
+    Lost,
+}
+
+fn classify_slot_error(err: &crate::network::NetworkError) -> SlotAudit {
+    use crate::network::NetworkError;
+    use crate::network::protocol::RemoteError;
+    match err {
+        NetworkError::CorruptedPlacement
+        | NetworkError::PlacementRejected(RemoteError::NotFound | RemoteError::Evicted) => {
+            SlotAudit::Lost
+        }
+        _ => SlotAudit::Unreachable,
+    }
+}
+
+/// Whether to replace a segment that cannot be rebuilt from its own shards.
+///
+/// If the shards are gone, always. If the hosts are only unreachable, wait until as many
+/// distinct hosts are available as the segment had, so a short outage does not replace a
+/// well-spread index with one packed onto a few hosts.
+fn should_rebuild_from_catalog(
+    lost_slots: usize,
+    previous_accounts: usize,
+    reachable_accounts: usize,
+) -> bool {
+    lost_slots > TOTAL_SHARDS - ERASURE_K || reachable_accounts >= previous_accounts
+}
+
 /// Audits active recovery segment shards and reconstructs + re-uploads any degraded slots (`< 14`).
 /// Invoked by `Sentinel` during periodic maintenance cycles.
+///
+/// A segment with fewer than `ERASURE_K` usable shards cannot be reconstructed from its hosts.
+/// The local catalog still holds the same data, so the active segments are dropped and the
+/// capsule is marked dirty, which makes the next publish upload a fresh full snapshot. The
+/// published shards stay on their hosts until the new root is confirmed.
 pub async fn repair_degraded_capsule_segments(
     identity: &IdentityBundle,
     metadata: &MetadataDb,
@@ -164,12 +203,13 @@ pub async fn repair_degraded_capsule_segments(
     // Lazily discover replacement hosts ONLY if at least one active segment has degraded shards.
     let mut candidate_cursor: Option<ReplicaCandidateCursor> = None;
     let mut total_shards_repaired = 0usize;
+    let mut rebuild_from_catalog = false;
 
     for seg in &mut local_state.active_segments {
         if seg.shard_receipts.len() != TOTAL_SHARDS {
             continue;
         }
-        let audit_outcomes: Vec<(usize, bool)> = stream::iter(0..TOTAL_SHARDS)
+        let audit_outcomes: Vec<(usize, SlotAudit)> = stream::iter(0..TOTAL_SHARDS)
             .map(|slot| {
                 let (host, receipt) = seg.shard_receipts[slot].clone();
                 let is_banned = metadata
@@ -179,10 +219,10 @@ pub async fn repair_degraded_capsule_segments(
                     .is_some_and(|s| s.ban_state(now).is_banned());
                 async move {
                     if is_banned {
-                        return (slot, false);
+                        return (slot, SlotAudit::Lost);
                     }
                     let Ok(peer) = PeerId::from_bytes(&host.device_peer_id) else {
-                        return (slot, false);
+                        return (slot, SlotAudit::Lost);
                     };
                     let Ok(client) = connect_or_fallback(
                         pool,
@@ -194,10 +234,12 @@ pub async fn repair_degraded_capsule_segments(
                     )
                     .await
                     else {
-                        return (slot, false);
+                        return (slot, SlotAudit::Unreachable);
                     };
-                    let ok = client.audit(&receipt).await.is_ok();
-                    (slot, ok)
+                    match client.audit(&receipt).await {
+                        Ok(_) => (slot, SlotAudit::Healthy),
+                        Err(err) => (slot, classify_slot_error(&err)),
+                    }
                 }
             })
             .buffer_unordered(CAPSULE_PUBLISH_CONCURRENCY)
@@ -206,23 +248,31 @@ pub async fn repair_degraded_capsule_segments(
 
         let degraded_slots: Vec<usize> = audit_outcomes
             .iter()
-            .filter_map(|&(slot, ok)| if !ok { Some(slot) } else { None })
+            .filter_map(|&(slot, audit)| (audit != SlotAudit::Healthy).then_some(slot))
             .collect();
         if degraded_slots.is_empty() {
             continue;
         }
         let healthy_slots: Vec<usize> = audit_outcomes
             .iter()
-            .filter_map(|&(slot, ok)| if ok { Some(slot) } else { None })
+            .filter_map(|&(slot, audit)| (audit == SlotAudit::Healthy).then_some(slot))
             .collect();
-        if healthy_slots.len() < ERASURE_K {
-            warn!(
-                segment_id = %seg.segment_ref.segment_id,
-                healthy = healthy_slots.len(),
-                "Recovery segment critically degraded (< 8 healthy shards)"
-            );
-            continue;
-        }
+        let mut lost_slots = audit_outcomes
+            .iter()
+            .filter(|(_, audit)| *audit == SlotAudit::Lost)
+            .count();
+        let previous_accounts = seg
+            .shard_receipts
+            .iter()
+            .map(|(host, _)| host.account_id)
+            .collect::<HashSet<_>>()
+            .len();
+        // The client pool can still hold sessions with hosts that just stopped answering.
+        let unreachable_accounts: HashSet<AccountId> = audit_outcomes
+            .iter()
+            .filter(|(_, audit)| *audit == SlotAudit::Unreachable)
+            .map(|&(slot, _)| seg.shard_receipts[slot].0.account_id)
+            .collect();
 
         if candidate_cursor.is_none() {
             candidate_cursor = Some(
@@ -237,6 +287,27 @@ pub async fn repair_degraded_capsule_segments(
                 .await,
             );
         }
+        let reachable_accounts = candidate_cursor.as_ref().map_or(0, |cursor| {
+            cursor
+                .distinct_hosts
+                .iter()
+                .filter(|(client, _)| !unreachable_accounts.contains(&client.endpoint().account))
+                .count()
+        });
+
+        if healthy_slots.len() < ERASURE_K {
+            warn!(
+                segment_id = %seg.segment_ref.segment_id,
+                healthy = healthy_slots.len(),
+                lost = lost_slots,
+                "Recovery segment critically degraded (< 8 healthy shards)"
+            );
+            if should_rebuild_from_catalog(lost_slots, previous_accounts, reachable_accounts) {
+                rebuild_from_catalog = true;
+                break;
+            }
+            continue;
+        }
 
         let mut recovered_shards: Vec<Option<Vec<u8>>> = vec![None; TOTAL_SHARDS];
         let mut recovered_count = 0usize;
@@ -245,7 +316,8 @@ pub async fn repair_degraded_capsule_segments(
                 let (host, receipt) = seg.shard_receipts[slot].clone();
                 let expected_source_hash = seg.segment_ref.placements[slot].source_hash;
                 async move {
-                    let peer = PeerId::from_bytes(&host.device_peer_id).ok()?;
+                    let peer = PeerId::from_bytes(&host.device_peer_id)
+                        .map_err(|_| SlotAudit::Lost)?;
                     let client = connect_or_fallback(
                         pool,
                         HostEndpoint {
@@ -255,7 +327,7 @@ pub async fn repair_degraded_capsule_segments(
                         &host.addresses,
                     )
                     .await
-                    .ok()?;
+                    .map_err(|_| SlotAudit::Unreachable)?;
                     match client
                         .get_recovered(
                             receipt.placement_id,
@@ -264,7 +336,7 @@ pub async fn repair_degraded_capsule_segments(
                         )
                         .await
                     {
-                        Ok((_, buf)) => Some((slot, buf.as_slice().to_vec())),
+                        Ok((_, buf)) => Ok((slot, buf.as_slice().to_vec())),
                         Err(err) => {
                             if matches!(err, crate::network::NetworkError::CorruptedPlacement) {
                                 warn!(
@@ -280,7 +352,7 @@ pub async fn repair_degraded_capsule_segments(
                                 );
                                 let _ = metadata.slash_partner_prepaid_credit(host.account_id, now);
                             }
-                            None
+                            Err(classify_slot_error(&err))
                         }
                     }
                 }
@@ -288,17 +360,31 @@ pub async fn repair_degraded_capsule_segments(
             .buffer_unordered(CAPSULE_PUBLISH_CONCURRENCY);
 
         while let Some(item) = fetches.next().await {
-            if let Some((slot, bytes)) = item {
-                recovered_shards[slot] = Some(bytes);
-                recovered_count += 1;
-                if recovered_count >= ERASURE_K {
-                    break;
+            match item {
+                Ok((slot, bytes)) => {
+                    recovered_shards[slot] = Some(bytes);
+                    recovered_count += 1;
+                    if recovered_count >= ERASURE_K {
+                        break;
+                    }
                 }
+                Err(SlotAudit::Lost) => lost_slots += 1,
+                Err(_) => {}
             }
         }
         drop(fetches);
 
         if recovered_count < ERASURE_K {
+            warn!(
+                segment_id = %seg.segment_ref.segment_id,
+                recovered = recovered_count,
+                lost = lost_slots,
+                "Recovery segment could not be fetched for repair (< 8 usable shards)"
+            );
+            if should_rebuild_from_catalog(lost_slots, previous_accounts, reachable_accounts) {
+                rebuild_from_catalog = true;
+                break;
+            }
             continue;
         }
         let seg_ref_owned = seg.segment_ref.clone();
@@ -325,7 +411,9 @@ pub async fn repair_degraded_capsule_segments(
         .ok()
         .flatten();
         let Some(full_shards) = full_shards else {
-            continue;
+            // The shards verify but do not decode to the segment, so they are of no use.
+            rebuild_from_catalog = true;
+            break;
         };
 
         let mut occupied_accounts: HashSet<AccountId> = seg
@@ -436,7 +524,22 @@ pub async fn repair_degraded_capsule_segments(
         }
     }
 
-    if total_shards_repaired > 0 {
+    if rebuild_from_catalog {
+        warn!("Rebuilding the recovery index from the local catalog on the next publish");
+        for seg in local_state.active_segments.drain(..) {
+            for (host, receipt) in seg.shard_receipts {
+                local_state
+                    .retiring_placements
+                    .push(RetiringSegmentPlacement {
+                        placement_id: receipt.placement_id,
+                        host,
+                        sealed_size: receipt.sealed_size,
+                    });
+            }
+        }
+    }
+
+    if total_shards_repaired > 0 || rebuild_from_catalog {
         // Keep replaced old shards live on their hosts until publish_recovery_capsule
         // confirms the updated RecoveryRootCapsule referencing the replacement shards.
         run_db_blocking(|| {
