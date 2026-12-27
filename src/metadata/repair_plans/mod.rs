@@ -52,12 +52,13 @@ impl RepairPlan {
             .any(|r| r.outcome == ReplacementOutcome::Pending)
     }
     pub(crate) fn validate(&self) -> Result<(), MetadataError> {
+        // The backup and its original placements may be from a time when the clock was ahead,
+        // so their times are not compared with those of the plan.
         self.backup.validate()?;
         if self.id.is_nil()
             || self.key.file != self.backup.file_id
             || self.key.version != self.backup.file_version_id
             || self.key.stripe >= self.backup.profile.stripe_count(self.backup.source_size)?
-            || self.created_at < self.backup.created_at
             || self.updated_at < self.created_at
             || self.replacements.is_empty()
             || self.replacements.len() > crate::config::TOTAL_SHARDS
@@ -132,7 +133,6 @@ impl RepairPlan {
                     || original.source_hash != row.source_hash
                     || original.source_size != row.source_size
                     || original.state != PlacementState::Committed
-                    || original.updated_at > self.created_at
                     || !ids.insert(original.id)
                 {
                     return Err(invalid("invalid original repair placement snapshot"));

@@ -1,5 +1,171 @@
 use super::*;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn checks_and_repairs_resume_after_the_clock_was_ahead_for_a_while() {
+    let mut hosts = Vec::new();
+    for entropy in 160..174 {
+        hosts.push(Disk::new(entropy).launch(false).await);
+    }
+    let owner = Disk::new(174).launch(false).await;
+    for host in &hosts {
+        owner_pool(&owner, host)
+            .await
+            .discover(host.peer())
+            .await
+            .unwrap();
+    }
+    let controller = file_controller(&owner).await;
+    let input = owner.disk.temp.path().join("clock.bin");
+    tokio::fs::write(&input, b"CLOCK_JUMP_".repeat(128))
+        .await
+        .unwrap();
+    let file = controller.upload_file(input).await.unwrap();
+    let version = owner
+        .db
+        .get_backup_intent(file)
+        .unwrap()
+        .unwrap()
+        .file_version_id;
+    let key = crate::metadata::repair_policy::RepairKey {
+        file,
+        version,
+        stripe: 0,
+    };
+    let mut sentinel = crate::sentinel::Sentinel::new(
+        owner.db.clone(),
+        owner.network.handle.clone(),
+        owner.disk.config.clone(),
+    )
+    .with_identity_bundle(owner.disk.identity.clone())
+    .with_placement_pool(controller.placement_clients())
+    .with_durability_monitor(controller.durability_monitor());
+
+    // While the clock is a year ahead no host accepts our requests, so all of them look offline.
+    let now = crate::common::time::unix_timestamp().unwrap();
+    let ahead = now + 365 * 86_400;
+    for host in &hosts {
+        let peer = host.peer().to_bytes();
+        for outcome in [
+            crate::metadata::OutboundAuditOutcome::MerklePass,
+            crate::metadata::OutboundAuditOutcome::Unreachable,
+        ] {
+            let at = if outcome == crate::metadata::OutboundAuditOutcome::MerklePass {
+                now
+            } else {
+                ahead
+            };
+            owner.db.record_outbound_audit(&peer, outcome, at).unwrap();
+        }
+    }
+    sentinel
+        .check_offline_bans(ahead, &mut std::collections::HashSet::new())
+        .await;
+    assert!(owner.db.repair_job(key).unwrap().unwrap().updated_at >= ahead);
+
+    // The clock is right again, and a host has lost its piece.
+    let later = now + 5 * 3600;
+    sentinel.recover_from_clock_jump(later);
+    let due = owner.db.due_repairs(later, 8).unwrap();
+    assert!(due.iter().any(|job| job.key == key), "repair must be due");
+    let lost = &hosts[0];
+    let piece = lost.db.list_hosted_placements().unwrap()[0]
+        .receipt
+        .placement_id;
+    lost.objects
+        .delete_for_owner(piece, owner.disk.identity.account().account_id())
+        .await
+        .unwrap();
+    // The next check is due one normal interval after the correction, not in a year.
+    let next_check = later + 4 * 3600;
+    sentinel.run_risk_based_audits(next_check).await;
+    let stats = owner.db.get_peer(&lost.peer().to_bytes()).unwrap().unwrap();
+    assert_eq!(stats.merkle_audits_fail + stats.full_fetch_audits_fail, 1);
+    owner
+        .db
+        .request_manual_repair(key, next_check, &Default::default())
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_started_while_the_clock_was_ahead_can_still_be_repaired() {
+    use crate::metadata::envelope::{deserialize, serialize};
+    use crate::metadata::{TABLE_BACKUP_INTENTS, TABLE_PLACEMENTS};
+    use redb::ReadableTable;
+
+    let mut hosts = Vec::new();
+    for entropy in 175..190 {
+        hosts.push(Disk::new(entropy).launch(false).await);
+    }
+    let owner = Disk::new(190).launch(false).await;
+    for host in &hosts {
+        owner_pool(&owner, host)
+            .await
+            .discover(host.peer())
+            .await
+            .unwrap();
+    }
+    let controller = file_controller(&owner).await;
+    let input = owner.disk.temp.path().join("ahead.bin");
+    tokio::fs::write(&input, b"STARTED_AHEAD_".repeat(128))
+        .await
+        .unwrap();
+    let file = controller.upload_file(input.clone()).await.unwrap();
+    tokio::fs::remove_file(input).await.unwrap();
+
+    // An upload that was started a year ahead and finished later keeps the future times.
+    let ahead = crate::common::time::unix_timestamp().unwrap() + 365 * 86_400;
+    let tx = owner.db.db.begin_write().unwrap();
+    {
+        let mut table = tx.open_table(TABLE_BACKUP_INTENTS).unwrap();
+        let mut backup: crate::metadata::BackupIntent = deserialize(
+            table
+                .get(file.as_bytes().as_slice())
+                .unwrap()
+                .unwrap()
+                .value(),
+        )
+        .unwrap();
+        backup.created_at = ahead;
+        table
+            .insert(
+                file.as_bytes().as_slice(),
+                serialize(&backup).unwrap().as_slice(),
+            )
+            .unwrap();
+        let mut table = tx.open_table(TABLE_PLACEMENTS).unwrap();
+        let rows: Vec<crate::metadata::PlacementRecord> = table
+            .iter()
+            .unwrap()
+            .map(|entry| deserialize(entry.unwrap().1.value()).unwrap())
+            .collect();
+        for mut row in rows {
+            row.created_at = ahead;
+            row.updated_at = ahead;
+            table
+                .insert(
+                    row.id.as_bytes().as_slice(),
+                    serialize(&row).unwrap().as_slice(),
+                )
+                .unwrap();
+        }
+    }
+    tx.commit().unwrap();
+
+    let lost = hosts
+        .iter()
+        .find(|host| !host.db.list_hosted_placements().unwrap().is_empty())
+        .unwrap();
+    let piece = lost.db.list_hosted_placements().unwrap()[0]
+        .receipt
+        .placement_id;
+    lost.objects
+        .delete_for_owner(piece, owner.disk.identity.account().account_id())
+        .await
+        .unwrap();
+    let repair = controller.repair_file(file).await.unwrap();
+    assert_eq!(repair.shards_regenerated, 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_audit_background_verifies_and_enforces_metered_mode() {
     use crate::{
