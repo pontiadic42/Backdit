@@ -258,6 +258,7 @@ async fn production_batch_pack_restores_members_after_restart_and_preserves_shar
         unused.id = crate::metadata::PlacementId::random();
         unused.state = crate::metadata::PlacementState::Pending;
         unused.receipt = None;
+        unused.updated_at = unused.created_at;
         let journal = crate::metadata::JournalEntry {
             id: uuid::Uuid::new_v4(),
             owner_account_id: unused.owner_account_id,
