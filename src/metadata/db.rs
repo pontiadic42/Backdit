@@ -92,7 +92,20 @@ impl MetadataDb {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        Self::open_database(Database::create(path)?, config)
+        let mut db = Database::create(path)?;
+        if let Some(schema) = Self::older_schema(&db)? {
+            // Copy the file while it is closed, then upgrade the original.
+            drop(db);
+            let backup = super::migrate::back_up(path, schema)?;
+            tracing::info!(
+                from = schema,
+                to = METADATA_SCHEMA_VERSION,
+                backup = %backup.display(),
+                "Upgrading the metadata database; the old version is kept as a backup"
+            );
+            db = Database::create(path)?;
+        }
+        Self::open_database(db, config)
     }
 
     /// Open an isolated in-memory redb instance (same ACID B-tree tables, zero disk churn).
@@ -101,27 +114,34 @@ impl MetadataDb {
         Self::open_database(db, config)
     }
 
-    fn open_database(raw_db: Database, config: &MetadataConfig) -> Result<Self, MetadataError> {
-        let db = Arc::new(raw_db);
-        let write_opts = MetadataWriteOptions::from_config(config);
-
-        // A tableless redb is fresh. Any versionless alpha database, even with
-        // empty tables, must be deliberately discarded outside this API.
+    /// Check that the database is fresh or readable. Returns its schema when it has to be
+    /// upgraded first. Changes nothing.
+    fn older_schema(db: &Database) -> Result<Option<u32>, MetadataError> {
+        // A tableless redb is fresh. A versionless alpha database, even with empty tables, is not.
         let read_txn = db.begin_read()?;
         let has_tables = read_txn.list_tables()?.next().is_some()
             || read_txn.list_multimap_tables()?.next().is_some();
+        let mut older = None;
         if has_tables {
             let table = read_txn.open_table(TABLE_SCHEMA).map_err(|_| {
                 MetadataError::UnsupportedSchema(
-                    "versionless database; fresh Backdit data directory required".into(),
+                    "this database has no version number, so this Backdit cannot read it. Nothing \
+                     was changed. Keep the file: move it aside instead of deleting it"
+                        .into(),
                 )
             })?;
             let version = table.get(0)?.map(|v| v.value());
-            if version != Some(METADATA_SCHEMA_VERSION) || table.len()? != 1 {
-                return Err(MetadataError::UnsupportedSchema(format!(
-                    "Alpha database schema changed in v0.1.19 (expected schema {METADATA_SCHEMA_VERSION}, found {version:?}); reset the local metadata directory"
-                )));
-            }
+            older = match version {
+                _ if table.len()? != 1 => return Err(Self::unsupported_schema(version)),
+                Some(METADATA_SCHEMA_VERSION) => None,
+                Some(found)
+                    if (super::migrate::OLDEST_UPGRADABLE_SCHEMA..METADATA_SCHEMA_VERSION)
+                        .contains(&found) =>
+                {
+                    Some(found)
+                }
+                _ => return Err(Self::unsupported_schema(version)),
+            };
             let expected_tables = [
                 TABLE_SCHEMA.name(),
                 TABLE_BILATERAL_LEDGER.name(),
@@ -172,13 +192,39 @@ impl MetadataDb {
                 ));
             }
         }
-        drop(read_txn);
+        Ok(older)
+    }
 
-        // Initialize schema and all tables in one durable commit.
+    fn unsupported_schema(found: Option<u32>) -> MetadataError {
+        MetadataError::UnsupportedSchema(match found {
+            Some(found) if found > METADATA_SCHEMA_VERSION => format!(
+                "this database was written by a newer Backdit (schema {found}, this version reads \
+                 up to {METADATA_SCHEMA_VERSION}). Nothing was changed. Update Backdit to open it, \
+                 and do not delete the file"
+            ),
+            _ => format!(
+                "this database was written by an older Backdit (expected schema \
+                 {METADATA_SCHEMA_VERSION}, found {found:?}) and cannot be upgraded automatically. \
+                 Nothing was changed. Keep the file: open it with the Backdit version that wrote \
+                 it, or move it aside (do not delete it) and run `backdit recovery restore` with \
+                 your 24 words"
+            ),
+        })
+    }
+
+    fn open_database(raw_db: Database, config: &MetadataConfig) -> Result<Self, MetadataError> {
+        let db = Arc::new(raw_db);
+        let write_opts = MetadataWriteOptions::from_config(config);
+        let older_schema = Self::older_schema(&db)?;
+
+        // Upgrade older records and initialize schema and all tables in one durable commit.
         let mut write_txn = db.begin_write()?;
         write_txn.set_two_phase_commit(write_opts.two_phase_commit);
         write_txn.set_quick_repair(write_opts.quick_repair);
         write_txn.set_durability(Durability::Immediate)?;
+        if let Some(schema) = older_schema {
+            super::migrate::migrate(&write_txn, schema)?;
+        }
         {
             write_txn
                 .open_table(TABLE_SCHEMA)?
