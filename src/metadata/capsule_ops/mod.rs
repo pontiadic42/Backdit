@@ -37,6 +37,9 @@ pub(super) const RECOVERY_STATE_MAGIC: &[u8; 8] = b"BKDTRST1";
 /// Hashes of roots sent to hosts since the last confirmed publish (32 bytes each).
 const ATTEMPTED_ROOTS_KEY: &[u8] = b"rec:attempted_roots";
 const MAX_ATTEMPTED_ROOTS: usize = 256;
+/// Segments of publishes that stopped half-way since the last confirmed one (16 bytes each).
+const UNFINISHED_SEGMENTS_KEY: &[u8] = b"rec:unfinished_segments";
+const MAX_UNFINISHED_SEGMENTS: usize = 4096;
 /// Highest sequence the user agreed to replace by restoring an older index.
 const ACKNOWLEDGED_SEQUENCE_KEY: &[u8] = b"rec:acknowledged_seq";
 /// When this installation was recovered from the words, while the index is not restored yet.
@@ -80,8 +83,28 @@ impl MetadataDb {
         self.set_recovery_marker(ATTEMPTED_ROOTS_KEY, &roots[excess..].concat())
     }
 
+    /// Segments that this installation wrote for a publish that was never confirmed.
+    pub(crate) fn unfinished_recovery_segments(&self) -> Result<Vec<Uuid>, MetadataError> {
+        let raw = self.recovery_marker(UNFINISHED_SEGMENTS_KEY)?;
+        let ids = raw.as_chunks::<16>().0.iter();
+        Ok(ids.map(|id| Uuid::from_bytes(*id)).collect())
+    }
+
+    pub(crate) fn record_unfinished_recovery_segments(
+        &self,
+        ids: impl IntoIterator<Item = Uuid>,
+    ) -> Result<(), MetadataError> {
+        let mut all = self.unfinished_recovery_segments()?;
+        all.extend(ids);
+        let excess = all.len().saturating_sub(MAX_UNFINISHED_SEGMENTS);
+        let raw: Vec<u8> = all[excess..].iter().flat_map(|id| *id.as_bytes()).collect();
+        self.set_recovery_marker(UNFINISHED_SEGMENTS_KEY, &raw)
+    }
+
+    /// Forget unconfirmed roots and segments, because a newer root was confirmed.
     pub(crate) fn clear_attempted_recovery_roots(&self) -> Result<(), MetadataError> {
-        self.set_recovery_marker(ATTEMPTED_ROOTS_KEY, &[])
+        self.set_recovery_marker(ATTEMPTED_ROOTS_KEY, &[])?;
+        self.set_recovery_marker(UNFINISHED_SEGMENTS_KEY, &[])
     }
 
     /// Remember that the index of a recovered account still has to be restored.

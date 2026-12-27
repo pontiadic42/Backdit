@@ -548,6 +548,23 @@ impl PlacementClient {
         Ok(ours.then_some(*header))
     }
 
+    /// Content of the Recovery Capsule with this `header`, still encrypted and not verified.
+    pub async fn capsule_ciphertext(
+        &self,
+        header: &crate::recovery::capsule::RecoveryCapsuleHeader,
+    ) -> Result<Option<Vec<u8>>, NetworkError> {
+        let locator = header.locator;
+        let reply = self
+            .exchange_with_retry_policy(RequestOperation::GetCapsule { locator }, None, false)
+            .await?;
+        Ok(match reply.control.body {
+            ResponseOperation::CapsuleFound { header: found } if *found == *header => {
+                Some(reply.payload.to_vec())
+            }
+            _ => None,
+        })
+    }
+
     /// Store an owner-signed Recovery Capsule over the shared authenticated `PlacementClient` session.
     /// Does not retry `PeerUnreachable` multiple times so 24-replica fanouts fail fast onto healthy hosts.
     pub async fn store_capsule(

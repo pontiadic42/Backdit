@@ -3,7 +3,7 @@
 //! Segments need storage credit and 14 hosts, like files. The root needs neither, so whatever is
 //! missing from the published segments is put into the root itself, as long as it fits.
 
-use super::publish::{build_root_body, refuse_to_replace_newer_index};
+use super::publish::{build_root_body, own_segments, refuse_to_replace_newer_index};
 use super::*;
 use crate::recovery::segment::{
     DEFAULT_CAPSULE_SEGMENT_TARGET_BYTES, partition_payload_into_segments, seal_inline_root_capsule,
@@ -111,6 +111,7 @@ pub(super) async fn publish_inline_root(
             pool,
             &cursor,
             previous.0.max(persisted),
+            &own_segments(metadata, &state)?,
         )
         .await?;
     }
