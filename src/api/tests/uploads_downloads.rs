@@ -550,6 +550,43 @@ async fn upload_local_rejects_protected_backdit_roots_with_403() {
         .unwrap();
 }
 
+/// Closing the browser tab, or the web UI giving up waiting, drops the connection while a large
+/// folder is still being listed. The backup must start anyway.
+#[tokio::test]
+async fn upload_local_starts_even_when_the_client_disconnects() {
+    use tower::ServiceExt;
+
+    let (temp, state, token, app, workers) = make_test_api_with_controller(false).await;
+    let folder = temp.path().join("photos");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("a.txt"), b"keep me").unwrap();
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/v1/files/upload-local")
+        .header("authorization", format!("Bearer {}", token.as_str()))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({ "path": folder }).to_string(),
+        ))
+        .unwrap();
+    {
+        let mut response = std::pin::pin!(app.oneshot(req));
+        assert!(futures::poll!(&mut response).is_pending());
+    }
+
+    let started = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while state.db.list_all_transfers().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    });
+    assert!(started.await.is_ok(), "the backup never started");
+
+    workers
+        .shutdown(std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+}
+
 #[test]
 fn quota_validation_allows_above_1000_gb_within_available_disk() {
     assert!(crate::api::config_handlers::validate_quota_gb(2500, Some(4000)).is_ok());
