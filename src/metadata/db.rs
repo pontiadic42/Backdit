@@ -346,6 +346,33 @@ impl MetadataDb {
             .is_some_and(|v| v.value().first().copied().unwrap_or(0) != 0))
     }
 
+    /// Note a garbage collection at `now` and return since when they have run without a gap of
+    /// more than `max_gap` seconds. A clock that was changed counts as a gap too.
+    pub(crate) fn note_gc_run(&self, now: u64, max_gap: u64) -> Result<u64, MetadataError> {
+        const KEY: &[u8] = b"gc_running_since_and_last_run";
+        let write_txn = self.begin_write_critical()?;
+        let since = {
+            let mut table = write_txn.open_table(TABLE_STORAGE_METRICS)?;
+            let previous = table.get(KEY)?.and_then(|value| {
+                let (since, last) = value.value().split_at_checked(8)?;
+                Some((
+                    u64::from_be_bytes(since.try_into().ok()?),
+                    u64::from_be_bytes(last.try_into().ok()?),
+                ))
+            });
+            let since = previous
+                .filter(|(_, last)| now >= *last && now - last <= max_gap)
+                .map_or(now, |(since, _)| since);
+            let mut value = [0u8; 16];
+            value[..8].copy_from_slice(&since.to_be_bytes());
+            value[8..].copy_from_slice(&now.to_be_bytes());
+            table.insert(KEY, value.as_slice())?;
+            since
+        };
+        write_txn.commit()?;
+        Ok(since)
+    }
+
     /// Persist the sequence number of the last successfully published Recovery Capsule.
     pub fn set_last_published_capsule_seq(&self, seq: u64) -> Result<(), MetadataError> {
         const KEY: &[u8] = b"recovery_capsule_last_published_seq";
