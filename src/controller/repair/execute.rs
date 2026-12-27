@@ -522,6 +522,22 @@ impl Controller {
             )
             .await?;
 
+        // A host that just failed its piece must not get it back: the repair plan would be refused.
+        // Where hosts may hold several pieces, the selection above does not exclude them.
+        let mut failed_accounts = HashSet::new();
+        if !enforce_distinct {
+            failed_accounts.extend(
+                committed_rows
+                    .iter()
+                    .filter(|row| failed_indices.contains(&row.shard_index))
+                    .filter_map(|row| row.host.as_ref().map(|host| host.account_id)),
+            );
+            candidate_hosts.retain(|ep| !failed_accounts.contains(&ep.account));
+            repair_pool.retain(|ep| !failed_accounts.contains(&ep.account));
+            let missing = failed_indices.len().saturating_sub(candidate_hosts.len());
+            candidate_hosts.extend(repair_pool.drain(..missing.min(repair_pool.len())));
+        }
+
         // Pre-flight credit check (#4): skip local disk read & 64 MiB RS encoding when every
         // candidate host is already known to reject us with InsufficientCredit.
         let credit_banned = self.owner_transfers.clients().insufficient_credit_peers();
@@ -871,6 +887,7 @@ impl Controller {
                             let cand = repair_pool.remove(0);
                             if cand.account == backup.owner_account_id
                                 || rejected_peers.contains(&cand.peer)
+                                || failed_accounts.contains(&cand.account)
                                 || (enforce_distinct && used_accounts.contains(&cand.account))
                             {
                                 continue;
