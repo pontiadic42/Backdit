@@ -54,7 +54,8 @@ async fn production_restore_accepts_every_file_name_that_was_backed_up() {
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             let restored = std::path::PathBuf::from(body["destination_path"].as_str().unwrap());
             tokio::time::timeout(Duration::from_secs(20), async {
-                while !restored.exists() {
+                // An empty file may hold the name for a moment.
+                while !std::fs::read(&restored).is_ok_and(|bytes| !bytes.is_empty()) {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })
