@@ -13,7 +13,7 @@ use super::*;
 
 mod helpers;
 pub(in crate::metadata) use helpers::{
-    check_claim, live_rows, load_job, load_state, physical_backup, sync_job,
+    check_claim, live_rows, load_job, load_state, physical_backup, reachable_pieces, sync_job,
 };
 
 pub(in crate::metadata) fn purge_repair_jobs_for_version(
@@ -240,22 +240,50 @@ impl MetadataDb {
     }
 
     /// `key` must already resolve a logical pack member to its physical backup.
-    /// Manual requests bypass degradation grace and clear prior automatic retry
-    /// backoff so an operator clicking "Repair Now" can retry immediately, while
-    /// preserving flap cooldowns (`cooldown_until`).
+    /// Bypasses degradation grace and clears prior automatic retry backoff. The flap
+    /// cooldown (`cooldown_until`) stays, unless so many hosts are gone that waiting could
+    /// lose the file.
     pub(crate) fn request_manual_repair(
         &self,
         key: RepairKey,
         now: u64,
         policy: &RepairPolicy,
     ) -> Result<PersistedRepairJob, MetadataError> {
+        self.request_repair(key, now, policy, false)
+    }
+
+    /// Like `request_manual_repair`, for a person who asked for the repair: never waits for
+    /// a cooldown.
+    pub(crate) fn request_repair_now(
+        &self,
+        key: RepairKey,
+        now: u64,
+        policy: &RepairPolicy,
+    ) -> Result<PersistedRepairJob, MetadataError> {
+        self.request_repair(key, now, policy, true)
+    }
+
+    fn request_repair(
+        &self,
+        key: RepairKey,
+        now: u64,
+        policy: &RepairPolicy,
+        skip_cooldown: bool,
+    ) -> Result<PersistedRepairJob, MetadataError> {
         policy.validate().map_err(state_error)?;
         let mut tx = self.begin_write_critical()?;
         tx.set_durability(Durability::Immediate)?;
-        physical_backup(&tx, key)?;
+        let backup = physical_backup(&tx, key)?;
         let mut state = load_state(&tx, key, now)?;
-        if state.retry_at > now {
+        let clear_cooldown = state.cooldown_until > now
+            && (skip_cooldown
+                || reachable_pieces(&tx, &live_rows(&tx, key, &backup)?, now)?
+                    < usize::from(policy.watch_min));
+        if state.retry_at > now || clear_cooldown {
             state.retry_at = 0;
+            if clear_cooldown {
+                state.cooldown_until = 0;
+            }
             state.updated_at = now;
             state.revision = state
                 .revision

@@ -306,3 +306,26 @@ pub(in crate::metadata) fn live_rows(
     }
     Ok(current)
 }
+
+/// Pieces of a stripe whose host is not known to be offline or banned.
+pub(in crate::metadata) fn reachable_pieces(
+    tx: &WriteTransaction,
+    rows: &[PlacementRecord],
+    now: u64,
+) -> Result<usize, MetadataError> {
+    let peers = tx.open_table(TABLE_PEERS)?;
+    let mut reachable = std::collections::HashSet::new();
+    for row in rows {
+        let Some(host) = &row.host else { continue };
+        let banned = match peers.get(host.device_peer_id.as_slice())? {
+            Some(stats) => deserialize::<PeerStats>(stats.value())?
+                .ban_state(now)
+                .is_banned(),
+            None => false,
+        };
+        if !banned {
+            reachable.insert(row.shard_index);
+        }
+    }
+    Ok(reachable.len())
+}

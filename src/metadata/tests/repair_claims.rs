@@ -91,6 +91,58 @@ fn repair_manual_reclaim_preserves_new_cooldown_after_expiry_and_exclusive_reope
 }
 
 #[test]
+fn cooldown_does_not_hold_back_a_requested_or_urgent_repair() {
+    let db = temp_db();
+    let (key, rows) = repair_metadata_fixture(&db);
+    let config = crate::config::RepairConfig::default();
+    let claimable = |job: &_, now| {
+        let guard = db.repair_runtime.try_admit(key, 2).unwrap();
+        db.claim_repair(job, &guard, now, &config)
+            .unwrap()
+            .is_some()
+    };
+    // A finished repair starts a cooldown.
+    db.record_repair_assessment(key, &repair_probes(&rows, 11, 100), 102, &config.policy)
+        .unwrap();
+    let healed = db
+        .record_repair_assessment(key, &repair_probes(&rows, 14, 120), 122, &config.policy)
+        .unwrap();
+    assert!(healed.cooldown_until > 200);
+
+    // The background check waits for it while most hosts are still there.
+    let job = db.request_manual_repair(key, 130, &config.policy).unwrap();
+    assert!(!claimable(&job, 130));
+
+    // It must not wait once the hosts are gone.
+    let stats = PeerStats {
+        score: BAN_THRESHOLD - 1,
+        ..Default::default()
+    };
+    db.put_peer(&rows[0].host.as_ref().unwrap().device_peer_id, &stats)
+        .unwrap();
+    let job = db.request_manual_repair(key, 150, &config.policy).unwrap();
+    assert!(claimable(&job, 150));
+}
+
+#[test]
+fn a_person_asking_for_a_repair_does_not_wait_for_the_cooldown() {
+    let db = temp_db();
+    let (key, rows) = repair_metadata_fixture(&db);
+    let config = crate::config::RepairConfig::default();
+    db.record_repair_assessment(key, &repair_probes(&rows, 11, 100), 102, &config.policy)
+        .unwrap();
+    db.record_repair_assessment(key, &repair_probes(&rows, 14, 120), 122, &config.policy)
+        .unwrap();
+    let job = db.request_repair_now(key, 130, &config.policy).unwrap();
+    let guard = db.repair_runtime.try_admit(key, 2).unwrap();
+    assert!(
+        db.claim_repair(&job, &guard, 130, &config)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
 fn repair_expiry_cannot_reclaim_the_same_producer_but_new_admission_fences_the_old_claim() {
     use crate::config::RepairConfig;
     let db = temp_db();

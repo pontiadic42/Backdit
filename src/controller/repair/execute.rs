@@ -166,7 +166,7 @@ impl Controller {
         let now = crate::common::time::unix_timestamp()?;
         let policy = config.policy.clone();
         let job = if manual {
-            self.metadata_work(move |db| db.request_manual_repair(key, now, &policy))
+            self.metadata_work(move |db| db.request_repair_now(key, now, &policy))
                 .await?
         } else {
             let Some(existing_job) = self.metadata_work(move |db| db.repair_job(key)).await? else {
