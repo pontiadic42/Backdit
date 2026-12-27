@@ -141,7 +141,7 @@ async fn production_api_live_durability_distinguishes_restore_from_host_diversit
             full["health_details"]["reason"]
                 .as_str()
                 .unwrap()
-                .contains("across 1 private hosts")
+                .contains("on only 1 host. Losing one host would lose this backup")
         );
         assert!(
             !full["health_details"]["reason"]
