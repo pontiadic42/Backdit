@@ -136,6 +136,25 @@ test('intentional small-swarm policies with 14/14 pieces keep amber badge withou
   assert.equal(privateSmall.badgeClass, 'badge-warning');
   assert.equal(privateSmall.dotClass, 'warn');
 
+  for (const hosts of [1, 2]) {
+    const fragile = classifyFileDurability(
+      {
+        state: 'degraded',
+        min_reachable_shards: 14,
+        min_independent_hosts: hosts,
+        total_chunks: 1,
+        total_shards: 14,
+        observed_at: nowSec - 60,
+        valid_for_secs: 900,
+        policy: 'degraded_private',
+        reason: 'Losing one host would lose this backup.',
+      },
+      nowSec * 1000
+    );
+    assert.equal(fragile.label, 'Too Few Hosts');
+    assert.equal(fragile.badgeClass, 'badge-warning');
+  }
+
   const alphaSmall = classifyFileDurability(
     {
       state: 'degraded',
