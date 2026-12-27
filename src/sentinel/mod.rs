@@ -106,7 +106,8 @@ pub(crate) fn should_republish_recovery_capsule(
     if last_publish_ts == 0 {
         return true;
     }
-    safety_refresh_secs > 0 && now.saturating_sub(last_publish_ts) >= safety_refresh_secs
+    // A publish time that is a day ahead is from a wrong clock, so refresh then too.
+    safety_refresh_secs > 0 && now.abs_diff(last_publish_ts) >= safety_refresh_secs
 }
 
 // ============================================================================
@@ -203,6 +204,27 @@ pub struct Sentinel {
 }
 
 impl Sentinel {
+    /// The clock was ahead and has been corrected, so nothing may wait for the times it recorded.
+    pub(crate) fn recover_from_clock_jump(&mut self, now: u64) {
+        match self.db.forget_future_times(now) {
+            Ok(0) => {}
+            Ok(changed) => warn!(
+                changed,
+                "The system clock was ahead; restarted the checks and repairs it had postponed"
+            ),
+            Err(e) => warn!("Failed to restart checks after a clock change: {e}"),
+        }
+        self.last_health_sample_day = self
+            .last_health_sample_day
+            .min((now / 86400).saturating_sub(1));
+        self.last_cloud_header_publish = self.last_cloud_header_publish.min(now);
+        if let Ok(mut audited) = self.last_audited_placements.lock() {
+            for at in audited.values_mut() {
+                *at = (*at).min(now);
+            }
+        }
+    }
+
     fn build_trusted_peers(config: &BackditConfig) -> HashSet<Vec<u8>> {
         use std::str::FromStr;
 
@@ -328,6 +350,8 @@ impl Sentinel {
         // Sentinel must not unlink sources that prepared backups need for resume.
 
         let mut cycle_count = 0u32;
+        // Start by assuming that the clock was corrected while the node was off.
+        let mut last_cycle = u64::MAX;
 
         if let Ok(now) = crate::common::time::unix_timestamp() {
             self.reconcile_verified_file_health(
@@ -364,6 +388,10 @@ impl Sentinel {
                 }
             };
             let current_day = now / 86400;
+            if now.saturating_add(crate::metadata::clock_ops::CLOCK_JUMP_SECS) < last_cycle {
+                self.recover_from_clock_jump(now);
+            }
+            last_cycle = now;
 
             // Bilateral GiB-hour economy accrual tick (Phase 11)
             if let Err(e) = self.db.tick_bilateral_accrual(now) {

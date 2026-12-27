@@ -7,7 +7,10 @@ fn composite_time_key(ts: u64, peer_id: &[u8]) -> Vec<u8> {
     out
 }
 
-fn ts_from_be_bytes(bytes: &[u8]) -> Option<u64> {
+/// No audit or offline check is scheduled further ahead than this.
+pub(in crate::metadata) const OFFLINE_SCHEDULE_HORIZON_SECS: u64 = MATURE_SOFT_BAN_HOURS * 3600;
+
+pub(in crate::metadata) fn ts_from_be_bytes(bytes: &[u8]) -> Option<u64> {
     if bytes.len() != 8 {
         return None;
     }
