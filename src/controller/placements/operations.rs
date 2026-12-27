@@ -128,6 +128,7 @@ impl OwnerTransfers {
             }
             Err(ControllerError::Network(
                 crate::network::NetworkError::PeerUnreachable(_)
+                | crate::network::NetworkError::NotHosting(_)
                 | crate::network::NetworkError::ResourceUnavailable
                 | crate::network::NetworkError::ChannelClosed
                 | crate::network::NetworkError::PlacementRejected(

@@ -249,7 +249,7 @@ impl PlacementStreams {
                             ReusableStream { stream, opened: Instant::now(), last_used: Instant::now(), exchanges: 0 }
                         }
                         Err(libp2p_stream::OpenStreamError::UnsupportedProtocol(_)) => {
-                            return Err(NetworkError::Protocol(
+                            return Err(NetworkError::NotHosting(
                                 "Peer does not support placement stream protocol".into(),
                             ));
                         }

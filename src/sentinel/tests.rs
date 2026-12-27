@@ -578,6 +578,11 @@ fn evicted_audit_error_is_neutral_and_does_not_penalize_score() {
         classify_audit_rpc_error(&NetworkError::ResourceUnavailable),
         AuditErrorClass::Unreachable
     );
+    // The partner runs a `--direct` command instead of its daemon.
+    assert_eq!(
+        classify_audit_rpc_error(&NetworkError::NotHosting("no daemon".into())),
+        AuditErrorClass::Unreachable
+    );
 }
 
 #[test]

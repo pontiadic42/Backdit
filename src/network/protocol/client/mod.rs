@@ -56,6 +56,7 @@ pub(crate) fn is_outbound_audit_unreachable(err: &NetworkError) -> bool {
     matches!(
         err,
         NetworkError::PeerUnreachable(_)
+            | NetworkError::NotHosting(_)
             | NetworkError::ChannelClosed
             | NetworkError::ResourceUnavailable
             | NetworkError::PlacementRejected(
