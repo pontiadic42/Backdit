@@ -365,7 +365,7 @@ async fn an_index_inside_the_root_is_not_replaced_by_another_computer() {
 
     // An installation that lost its database gets such an index back as well.
     let lost = swarm.computer(46, "lost");
-    assert!(record.is_newer_than(&lost.db, swarm.now).unwrap());
+    assert!(record.is_newer_than(&lost.db, swarm.now).unwrap().is_some());
     lost.restore(Default::default()).await.unwrap();
     assert!(lost.db.is_recovery_index_known().unwrap());
     assert_eq!(lost.files(), ["first.txt", "more.txt"]);
