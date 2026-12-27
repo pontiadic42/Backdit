@@ -10,6 +10,65 @@ fn temp_db() -> MetadataDb {
     MetadataDb::open(&path, &crate::config::MetadataConfig::default()).unwrap()
 }
 
+/// In-memory storage that behaves like a full disk while `full` is set.
+#[derive(Debug)]
+struct FillableBackend {
+    inner: redb::backends::InMemoryBackend,
+    full: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl FillableBackend {
+    fn check(&self) -> Result<(), redb::BackendError> {
+        if self.full.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
+        }
+        Ok(())
+    }
+}
+impl redb::StorageBackend for FillableBackend {
+    fn len(&self) -> Result<u64, redb::BackendError> {
+        self.inner.len()
+    }
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
+        self.inner.read(offset, out)
+    }
+    fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
+        self.check()?;
+        self.inner.set_len(len)
+    }
+    fn sync_data(&self) -> Result<(), redb::BackendError> {
+        self.check()?;
+        self.inner.sync_data()
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
+        self.check()?;
+        self.inner.write(offset, data)
+    }
+}
+
+#[test]
+fn a_full_disk_leaves_the_database_waiting_to_be_reopened() {
+    let mut db = temp_db();
+    let full = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    db.db = redb::Database::builder()
+        .create_with_backend(FillableBackend {
+            inner: redb::backends::InMemoryBackend::new(),
+            full: full.clone(),
+        })
+        .unwrap()
+        .into();
+    db.set_capsule_dirty(true).unwrap();
+    assert!(!db.needs_reopen());
+
+    full.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(db.set_capsule_dirty(true).is_err());
+    assert!(db.needs_reopen());
+
+    // Free space alone does not help, which is why the node has to start again.
+    full.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(db.set_capsule_dirty(true).is_err());
+    assert!(db.needs_reopen());
+}
+
 #[test]
 fn test_file_crud() {
     let db = temp_db();

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-use super::node::run_node_with_tray;
+use super::node::{MetadataReopenRequired, run_node_with_tray};
 
 #[derive(Clone, Default)]
 pub(super) struct DesktopTray {
@@ -463,17 +463,32 @@ pub fn run_daemon(
 
     // Create tokio runtime and run the node
     let rt = tokio::runtime::Runtime::new()?;
-    let run_result = rt.block_on(async {
-        run_node_with_tray(
+    let bundle = Arc::new(bundle);
+    let mut config = config;
+    let mut open = open && !opened_browser;
+    let run_result = loop {
+        // Each run ends by cancelling its own token, so a restart needs a fresh one.
+        let result = rt.block_on(run_node_with_tray(
             config,
-            Arc::new(bundle),
+            bundle.clone(),
             no_web_ui,
-            open && !opened_browser,
-            daemon_cancel,
+            open,
+            daemon_cancel.child_token(),
             tray.clone(),
-        )
-        .await
-    });
+        ));
+        match result {
+            Err(error) if error.is::<MetadataReopenRequired>() && !daemon_cancel.is_cancelled() => {
+                tracing::warn!(%error, "Starting the node again");
+            }
+            result => break result,
+        }
+        // Settings may have changed while the node was running.
+        config = match BackditConfig::load() {
+            Ok(config) => config,
+            Err(error) => break Err(error.into()),
+        };
+        open = false;
+    };
     tray.shutdown();
     run_result
 }
