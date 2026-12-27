@@ -34,6 +34,42 @@ pub(super) async fn retire_old_placements(
     results.into_iter().flatten().collect()
 }
 
+/// Shard ids that `root` refers to.
+pub(super) fn root_piece_ids(
+    root: &crate::recovery::segment::RecoveryRootBody,
+) -> HashSet<PlacementId> {
+    root.segments
+        .iter()
+        .flat_map(|seg| seg.placements.iter().map(|p| p.placement_id))
+        .collect()
+}
+
+/// Deletes queued old shards, except those that a root on some host may still refer to.
+pub(super) async fn retire_unneeded_placements(
+    metadata: &MetadataDb,
+    pool: &PlacementClientPool,
+    local_state: &mut crate::metadata::LocalRecoveryState,
+) -> Result<(), RecoveryError> {
+    let held = run_db_blocking(|| metadata.held_recovery_pieces())
+        .map_err(RecoveryError::MetadataError)?
+        .unwrap_or_default();
+    let published_ids = local_state
+        .published_root
+        .as_ref()
+        .map(root_piece_ids)
+        .unwrap_or_default();
+    let (needed, safe_to_retire): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut local_state.retiring_placements)
+            .into_iter()
+            .partition(|entry| {
+                published_ids.contains(&entry.placement_id) || held.contains(&entry.placement_id)
+            });
+    let mut remaining = retire_old_placements(pool, safe_to_retire).await;
+    remaining.extend(needed);
+    local_state.retiring_placements = remaining;
+    Ok(())
+}
+
 /// Flushes any orphaned staged/unconfirmed segments or pending retirements persisted in
 /// `LocalRecoveryState` (e.g. after a mid-compaction crash), reconciling `TABLE_BILATERAL_LEDGER`.
 pub async fn cleanup_pending_recovery_retirements(
@@ -96,7 +132,7 @@ pub(super) async fn cleanup_pending_recovery_retirements_with_pool(
         // Never retire old shards when a published sequence exists without a known
         // published_root snapshot, or when shards are still referenced by the currently
         // published RecoveryRootCapsule (e.g. restored segments or deferred segment-repair
-        // retirements awaiting the next root publish).
+        // retirements awaiting the next root publish) or by another root on some host.
         if local_state.published_root.is_none() && local_state.last_published_sequence > 0 {
             tracing::debug!(
                 pending = retiring_before,
@@ -104,23 +140,7 @@ pub(super) async fn cleanup_pending_recovery_retirements_with_pool(
                 "Deferring recovery segment retirements until replacement root capsule is published"
             );
         } else {
-            let published_ids: HashSet<PlacementId> = local_state
-                .published_root
-                .as_ref()
-                .map(|root| {
-                    root.segments
-                        .iter()
-                        .flat_map(|seg| seg.placements.iter().map(|p| p.placement_id))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let (still_published, safe_to_retire): (Vec<_>, Vec<_>) =
-                std::mem::take(&mut local_state.retiring_placements)
-                    .into_iter()
-                    .partition(|entry| published_ids.contains(&entry.placement_id));
-            let mut remaining = retire_old_placements(pool, safe_to_retire).await;
-            remaining.extend(still_published);
-            local_state.retiring_placements = remaining;
+            retire_unneeded_placements(metadata, pool, local_state).await?;
         }
     }
 

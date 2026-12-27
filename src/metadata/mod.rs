@@ -50,7 +50,8 @@ pub(crate) mod tests;
 pub use backup_ops::independent_shard_hosts;
 pub use bilateral::*;
 pub use capsule_ops::{
-    DirtyRecoveryKey, LocalRecoveryState, LocalSegmentRecord, RetiringSegmentPlacement,
+    DirtyRecoveryKey, HeldRecoveryPieces, LocalRecoveryState, LocalSegmentRecord,
+    RetiringSegmentPlacement,
 };
 pub use db::*;
 pub use host_placement::*;
