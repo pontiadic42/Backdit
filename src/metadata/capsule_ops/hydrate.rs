@@ -1,5 +1,7 @@
 use super::*;
-use crate::metadata::{HostedPlacementRecord, HostedPlacementState, TABLE_HOST_PLACEMENTS};
+use crate::metadata::{
+    BackupIntent, HostedPlacementRecord, HostedPlacementState, TABLE_HOST_PLACEMENTS,
+};
 
 impl MetadataDb {
     /// Hydrates a restored RecoveryCapsule into local schema 10 tables inside a single atomic write transaction.
@@ -40,13 +42,51 @@ impl MetadataDb {
 
         let tombstoned: HashSet<Uuid> = payload.tombstones.iter().map(|ts| ts.file_id).collect();
 
+        // An older local database can name the version of a file from before an overwrite, or a
+        // version that was backed up after this index. Only the newer version may stay: its pieces
+        // and those of the other one must not end up in the same list.
+        let mut outdated_local: HashMap<Uuid, BackupIntent> = HashMap::new();
+        let mut newer_local: HashSet<Uuid> = HashSet::new();
+        {
+            let mut restored_versions: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
+            for p in &payload.placements {
+                restored_versions
+                    .entry(p.file_id)
+                    .or_default()
+                    .insert(p.file_version_id);
+            }
+            let files = txn.open_table(TABLE_FILES)?;
+            let intents = txn.open_table(TABLE_BACKUP_INTENTS)?;
+            for entry in &payload.files {
+                let restored = &entry.manifest;
+                let key = restored.id.as_bytes().as_slice();
+                let (Some(versions), Some(manifest), Some(intent)) = (
+                    restored_versions.get(&restored.id),
+                    files.get(key)?,
+                    intents.get(key)?,
+                ) else {
+                    continue;
+                };
+                let manifest: FileManifest = deserialize(manifest.value())?;
+                let intent: BackupIntent = deserialize(intent.value())?;
+                if versions.contains(&intent.file_version_id) {
+                    continue;
+                }
+                if manifest.created_at > restored.created_at {
+                    newer_local.insert(restored.id);
+                } else {
+                    outdated_local.insert(restored.id, intent);
+                }
+            }
+        }
+
         // 1. Files & Manifests
         {
             let mut manifests = txn.open_table(TABLE_FILES)?;
 
             for entry in &payload.files {
                 let manifest = &entry.manifest;
-                if tombstoned.contains(&manifest.id) {
+                if tombstoned.contains(&manifest.id) || newer_local.contains(&manifest.id) {
                     continue;
                 }
                 manifests.insert(
@@ -63,6 +103,9 @@ impl MetadataDb {
         {
             let mut grouped: HashMap<(Uuid, Uuid, u64), Vec<&PlacementRecord>> = HashMap::new();
             for p in &payload.placements {
+                if newer_local.contains(&p.file_id) {
+                    continue;
+                }
                 grouped
                     .entry((p.file_id, p.file_version_id, p.chunk_index))
                     .or_default()
@@ -298,6 +341,9 @@ impl MetadataDb {
             let mut file_placement_info: HashMap<Uuid, (AccountId, Uuid, HashSet<AccountId>)> =
                 HashMap::new();
             for p in &payload.placements {
+                if newer_local.contains(&p.file_id) {
+                    continue;
+                }
                 if p.state != PlacementState::Committed {
                     continue;
                 }
@@ -315,7 +361,8 @@ impl MetadataDb {
                 let m = &entry.manifest;
                 if tombstoned.contains(&m.id)
                     || matches!(m.storage, FileStorage::Packed { .. })
-                    || intents_table.get(m.id.as_bytes().as_slice())?.is_some()
+                    || (intents_table.get(m.id.as_bytes().as_slice())?.is_some()
+                        && !outdated_local.contains_key(&m.id))
                 {
                     continue;
                 }
@@ -330,7 +377,7 @@ impl MetadataDb {
                     } else {
                         crate::metadata::BackupPolicy::DegradedPrivate
                     };
-                    let intent = crate::metadata::BackupIntent {
+                    let intent = BackupIntent {
                         file_id: m.id,
                         file_version_id: *file_version_id,
                         owner_account_id: *owner_account_id,
@@ -348,6 +395,19 @@ impl MetadataDb {
                 }
             }
         }
+
+        // 7. Delete the pieces of versions that were overwritten after the local database was copied
+        let now = crate::common::time::unix_timestamp().unwrap_or(0);
+        let mut dirty_keys = Vec::new();
+        for intent in outdated_local.values() {
+            crate::metadata::backup_ops::retire_version_in_transaction(
+                &txn,
+                intent,
+                now,
+                &mut dirty_keys,
+            )?;
+        }
+        record_dirty_keys_in_txn(&txn, &dirty_keys)?;
 
         let commit_token = self.summary_counters.begin_commit();
         txn.commit()?;
