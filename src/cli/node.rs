@@ -92,9 +92,6 @@ async fn run_owned_node_with_tray(
         &config.storage.data_dir.join("metadata.redb"),
         &config.metadata,
     )?);
-    if let Err(error) = db.fail_interrupted_downloads() {
-        tracing::warn!(%error, "Could not mark interrupted downloads as failed");
-    }
     let hosted_store = Arc::new(build_hosted_store(runtime_config.clone(), workers.clone()).await?);
     let store = Arc::new(build_owned_store(&config, workers.clone()).await?);
     #[cfg(target_os = "linux")]
@@ -159,6 +156,9 @@ async fn run_owned_node_with_tray(
         )
         .with_bandwidth(bandwidth_manager.clone()),
     );
+    if let Err(error) = controller.clean_up_interrupted_restores().await {
+        tracing::warn!(%error, "Could not clean up interrupted restores");
+    }
 
     let api = Arc::new(ApiState {
         db: db.clone(),

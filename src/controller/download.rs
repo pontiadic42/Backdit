@@ -46,6 +46,14 @@ impl Drop for PartialRestore {
     }
 }
 
+/// Whether `path` has the name of a temp file created by `restore_to_file`.
+fn is_partial_restore(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.rsplit_once(".partial."))
+        .is_some_and(|(_, id)| Uuid::parse_str(id).is_ok())
+}
+
 impl Controller {
     /// Download a file from the network, replacing any file at `output_path`.
     pub async fn download_file(
@@ -145,6 +153,7 @@ impl Controller {
             .await
         {
             transfer.status = TransferStatus::Failed;
+            transfer.source_path = None;
             transfer.error = Some(e.to_string());
             if let Ok(ts) = crate::common::time::unix_timestamp() {
                 transfer.updated_at = ts;
@@ -155,6 +164,7 @@ impl Controller {
 
         // Mark transfer as complete
         transfer.status = TransferStatus::Completed;
+        transfer.source_path = None;
         if let Ok(ts) = crate::common::time::unix_timestamp() {
             transfer.updated_at = ts;
         }
@@ -208,6 +218,12 @@ impl Controller {
             output_path,
             &format!(".partial.{}", Uuid::new_v4()),
         );
+
+        // Recorded first, so the next start can delete the file if the app is killed.
+        transfer.source_path = std::path::absolute(&tmp_path)
+            .ok()
+            .map(|path| path.to_string_lossy().into_owned());
+        let _ = self.db.put_transfer(transfer);
 
         // Open temp output file (create_new to avoid clobbering an existing partial;
         // owner-only 0o600 on Unix so decrypted plaintext is never world-readable).
@@ -486,5 +502,30 @@ impl Drop for RunningDownload {
         if let Err(error) = self.db.fail_running_download(&self.id) {
             warn!(%error, transfer_id = %self.id, "Could not mark the stopped download as failed");
         }
+    }
+}
+
+impl Controller {
+    /// Restores that were running when the app was killed cannot continue: delete their
+    /// decrypted temp files and show them as failed. Call before any new restore starts.
+    pub async fn clean_up_interrupted_restores(&self) -> Result<(), ControllerError> {
+        self.metadata_work(|db| {
+            for mut transfer in db.list_active_transfers()? {
+                if transfer.direction != TransferDirection::Download {
+                    continue;
+                }
+                if let Some(path) = transfer.source_path.take().map(PathBuf::from)
+                    && is_partial_restore(&path)
+                {
+                    drop(PartialRestore(Some(path)));
+                }
+                transfer.status = TransferStatus::Failed;
+                transfer.error =
+                    Some("The app stopped during this restore. Restore the file again.".into());
+                db.put_transfer(&transfer)?;
+            }
+            Ok(())
+        })
+        .await
     }
 }
