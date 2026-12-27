@@ -76,6 +76,12 @@ pub const STALE_PARTNER_PRESSURE_TARGET_PCT: u64 = 80;
 /// Minimum continuous peer inactivity age (`60 days`) before a reciprocating partner is eligible under disk pressure.
 pub const STALE_PARTNER_INACTIVE_DAYS: u64 = 60;
 
+/// If this node was away for longer than this, its partners only look inactive.
+const OWN_ABSENCE_SECS: u64 = 4 * 86_400;
+
+/// Time that partners get to show up again after this node was away.
+const RETURN_GRACE_SECS: u64 = 7 * 86_400;
+
 // ============================================================================
 // Error Types
 // ============================================================================
@@ -357,7 +363,14 @@ impl GarbageCollector {
         let banned_reclaimed = self.reclaim_banned_peers_at(now).await?;
         let bootstrap_reclaimed = self.reclaim_bootstrap_debt_at(now).await?;
         let surplus_draining_reclaimed = self.reclaim_surplus_draining_at(now).await?;
-        let stale_partner_reclaimed = self.reclaim_stale_partners_on_disk_pressure(now).await?;
+        // Partners cannot contact a node that is off, and all of them look inactive when the clock
+        // jumps ahead. Give them time to show up before judging them.
+        let running_since = self.db.note_gc_run(now, OWN_ABSENCE_SECS)?;
+        let stale_partner_reclaimed = if now.saturating_sub(running_since) >= RETURN_GRACE_SECS {
+            self.reclaim_stale_partners_on_disk_pressure(now).await?
+        } else {
+            0
+        };
         shards_deleted += orphan_deleted
             + banned_reclaimed
             + bootstrap_reclaimed

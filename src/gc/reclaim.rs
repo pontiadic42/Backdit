@@ -857,6 +857,32 @@ mod v013_reclaim_tests {
     }
 
     #[tokio::test]
+    async fn partners_are_not_evicted_right_after_our_own_long_absence() {
+        const DAY: u64 = SECONDS_PER_DAY;
+        let now = crate::common::time::unix_timestamp().unwrap();
+        let (_dir, db, store, host, gc) = make_host_env(10, now).await;
+        store.test_set_offered_bytes(Some(10 * 1024 * 1024 * 1024));
+        store.test_set_physical_available_bytes(Some(crate::storage::DISK_FLOOR));
+        let partner = test_account(56);
+        let piece = commit_hosted_shard(&db, &host, partner, 8 * 1024 * 1024, now - 70 * DAY);
+        db.update_bilateral_ledger(partner, now - 70 * DAY, |l| l.balance_byte_seconds = 100)
+            .unwrap();
+        let state = || db.get_hosted_placement(piece).unwrap().unwrap().state;
+
+        // We were off for 65 days, so the partner had no chance to contact us.
+        db.note_gc_run(now - 65 * DAY, 4 * DAY).unwrap();
+        gc.gc_cycle().await.unwrap();
+        assert_eq!(state(), HostedPlacementState::Committed);
+
+        // A partner that stays away while we are running can be evicted.
+        for days_ago in (1..=9).rev() {
+            db.note_gc_run(now - days_ago * DAY, 4 * DAY).unwrap();
+        }
+        gc.gc_cycle().await.unwrap();
+        assert_eq!(state(), HostedPlacementState::Evicted);
+    }
+
+    #[tokio::test]
     async fn disk_pressure_gc_rechecks_floor_and_stops_at_2x_ceiling() {
         let now = 1_750_000_000u64;
         let (_dir, db, store, host, gc) = make_host_env(10, now).await;
