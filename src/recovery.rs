@@ -56,6 +56,11 @@ pub enum RecoveryError {
          longer be recovered with the words"
     )]
     NewerIndexElsewhere { sequence: u64 },
+    #[error(
+        "The file list of the recovered account has not been restored yet. Publishing now would \
+         replace it, and its files could no longer be recovered with the words"
+    )]
+    RestorePending,
     #[error("All recovery capsule providers failed or returned invalid data")]
     CapsuleResolutionFailed,
     #[error(
