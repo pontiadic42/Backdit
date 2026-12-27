@@ -27,6 +27,12 @@ pub enum NetworkError {
     #[error("Peer unreachable: {0}")]
     PeerUnreachable(String),
 
+    /// The peer is connected but does not accept requests for hosted pieces right now, for
+    /// example while its owner runs a `--direct` command instead of the daemon. It says nothing
+    /// about the pieces themselves, so audits treat it like an unreachable peer.
+    #[error("Peer is not hosting: {0}")]
+    NotHosting(String),
+
     #[error("Transport error: {0}")]
     Transport(String),
 

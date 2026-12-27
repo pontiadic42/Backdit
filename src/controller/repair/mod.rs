@@ -217,6 +217,7 @@ impl Controller {
                                 err,
                                 ControllerError::Network(
                                     crate::network::NetworkError::PeerUnreachable(_)
+                                        | crate::network::NetworkError::NotHosting(_)
                                         | crate::network::NetworkError::ResourceUnavailable
                                         | crate::network::NetworkError::ChannelClosed
                                 )
@@ -242,6 +243,7 @@ impl Controller {
                             unreachable_only = matches!(
                                 err,
                                 crate::network::NetworkError::PeerUnreachable(_)
+                                    | crate::network::NetworkError::NotHosting(_)
                                     | crate::network::NetworkError::ResourceUnavailable
                                     | crate::network::NetworkError::ChannelClosed
                                     | crate::network::NetworkError::PlacementRejected(
