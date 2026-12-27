@@ -539,29 +539,33 @@ impl Controller {
                 // shards and leave the committed V1 manifest, intent, and placements intact.
                 self.discard_pending_overwrite(&pending).await?;
             } else if latest.status != TransferStatus::Failed {
-                let has_intent = self
-                    .metadata_work(move |db| Ok(db.get_backup_intent(file_id)?.is_some()))
+                let (completed, has_intent) = self
+                    .metadata_work(move |db| {
+                        let completed = match db.get_file(&file_id) {
+                            Ok(_) => true,
+                            Err(MetadataError::FileNotFound(_)) => false,
+                            Err(err) => return Err(err),
+                        };
+                        Ok((completed, db.get_backup_intent(file_id)?.is_some()))
+                    })
                     .await?;
-                if has_intent {
-                    let has_manifest = self
-                        .metadata_work(move |db| Ok(db.get_file(&file_id).is_ok()))
-                        .await?;
-                    if has_manifest {
-                        self.delete_file_from_network(file_id).await?;
-                    } else {
+                // The manifest is only published with the last piece, so a listed file is a
+                // finished backup whatever this progress row says. Only the row may go.
+                if !completed {
+                    if has_intent {
                         self.delete_direct_file_from_network(file_id).await?;
                     }
+                    self.invalidate_file_durability(file_id);
+                    self.metadata_work(move |db| {
+                        let _ = db.delete_file_health(&file_id);
+                        match db.delete_file(&file_id) {
+                            Ok(()) | Err(MetadataError::FileNotFound(_)) => Ok(()),
+                            Err(err) => Err(err),
+                        }
+                    })
+                    .await?;
+                    self.mark_capsule_dirty();
                 }
-                self.invalidate_file_durability(file_id);
-                self.metadata_work(move |db| {
-                    let _ = db.delete_file_health(&file_id);
-                    match db.delete_file(&file_id) {
-                        Ok(()) | Err(MetadataError::FileNotFound(_)) => Ok(()),
-                        Err(err) => Err(err),
-                    }
-                })
-                .await?;
-                self.mark_capsule_dirty();
             }
         }
         self.metadata_work(move |db| db.delete_transfer(&id))
@@ -853,14 +857,20 @@ impl Controller {
         }
         if !has_pack {
             let local_path_to_save = persist_local_source.then(|| path.to_path_buf());
-            self.metadata_work(move |db| {
-                if let Some(local_path) = local_path_to_save {
-                    db.set_local_source_path(&id, &local_path)
-                } else {
-                    db.delete_local_source_path(&id)
-                }
-            })
-            .await?;
+            let recorded = self
+                .metadata_work(move |db| {
+                    // Never leave the path of an older version behind.
+                    db.delete_local_source_path(&id)?;
+                    match local_path_to_save {
+                        Some(local_path) => db.set_local_source_path(&id, &local_path),
+                        None => Ok(()),
+                    }
+                })
+                .await;
+            // The backup is already published. An error here would mark it as paused.
+            if let Err(error) = recorded {
+                tracing::warn!(file_id = %id, %error, "Could not record the local source for repairs");
+            }
         }
         self.mark_capsule_dirty();
         Ok(id)
