@@ -887,31 +887,38 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
-            // Connection 1: Content-Length response
-            if let Ok((mut s, _)) = listener.accept().await {
+            let mut downloads = 0;
+            while let Ok((mut s, _)) = listener.accept().await {
                 let mut req = [0u8; 1024];
-                let _ = s.read(&mut req).await;
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    payload_cl.len()
-                );
-                let _ = s.write_all(head.as_bytes()).await;
-                let _ = s.write_all(&payload_cl).await;
-            }
-            // Connection 2: Transfer-Encoding: chunked response
-            if let Ok((mut s, _)) = listener.accept().await {
-                let mut req = [0u8; 1024];
-                let _ = s.read(&mut req).await;
-                let head =
-                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-                let _ = s.write_all(head.as_bytes()).await;
-                for piece in payload_cl.chunks(16 * 1024) {
-                    let hdr = format!("{:x}\r\n", piece.len());
-                    let _ = s.write_all(hdr.as_bytes()).await;
-                    let _ = s.write_all(piece).await;
-                    let _ = s.write_all(b"\r\n").await;
+                let n = s.read(&mut req).await.unwrap_or(0);
+                // The client may ask for its progress at any time while it waits for the file.
+                if req[..n].starts_with(b"GET /api/v1/transfers") {
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+                        )
+                        .await;
+                    continue;
                 }
-                let _ = s.write_all(b"0\r\n\r\n").await;
+                downloads += 1;
+                if downloads == 1 {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload_cl.len()
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&payload_cl).await;
+                } else {
+                    let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    let _ = s.write_all(head.as_bytes()).await;
+                    for piece in payload_cl.chunks(16 * 1024) {
+                        let hdr = format!("{:x}\r\n", piece.len());
+                        let _ = s.write_all(hdr.as_bytes()).await;
+                        let _ = s.write_all(piece).await;
+                        let _ = s.write_all(b"\r\n").await;
+                    }
+                    let _ = s.write_all(b"0\r\n\r\n").await;
+                }
             }
         });
 
