@@ -1677,6 +1677,7 @@ async fn banned_peer_with_non_repairable_files_settles_offline_repairs_queued() 
     let stats = PeerStats {
         last_seen: now - 200 * 3600,
         last_successful_audit: now - 200 * 3600,
+        is_currently_unreachable: true,
         ..Default::default()
     };
     db.put_peer(&peer_bytes, &stats).unwrap();
@@ -1748,4 +1749,33 @@ fn select_pending_delete_journals_rotates_failed_applying_behind_newer_deletes()
         "newer untried delete must not be starved behind 64 failed Applying journals"
     );
     assert_eq!(cycle2[6].id, newer_reachable);
+}
+
+#[test]
+fn own_downtime_does_not_mark_hosts_offline_until_an_audit_fails_to_reach_them() {
+    use crate::metadata::{OutboundAuditOutcome, PeerStats};
+
+    let db = MetadataDb::open_in_memory(&crate::config::MetadataConfig::default()).unwrap();
+    let now = crate::common::time::unix_timestamp().unwrap();
+    // The last audit passed 30 hours ago; then our own computer was off.
+    let peer = b"host-seen-before-our-downtime".to_vec();
+    db.put_peer(
+        &peer,
+        &PeerStats {
+            last_seen: now - 30 * 3600,
+            last_successful_audit: now - 30 * 3600,
+            last_audit_timestamp: now - 30 * 3600,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!db.get_peer(&peer).unwrap().unwrap().is_offline(now));
+
+    // A host that really is gone counts as offline as soon as an audit cannot reach it.
+    db.record_outbound_audit(&peer, OutboundAuditOutcome::Unreachable, now)
+        .unwrap();
+    assert!(db.get_peer(&peer).unwrap().unwrap().is_offline(now));
+    db.record_outbound_audit(&peer, OutboundAuditOutcome::MerklePass, now)
+        .unwrap();
+    assert!(!db.get_peer(&peer).unwrap().unwrap().is_offline(now));
 }

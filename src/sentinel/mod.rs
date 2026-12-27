@@ -306,6 +306,14 @@ impl Sentinel {
         self
     }
 
+    /// Whether this node is connected to any peer, i.e. whether it can judge others as offline.
+    pub(crate) async fn own_node_is_connected(&self) -> bool {
+        self.network
+            .get_connected_peers()
+            .await
+            .is_ok_and(|peers| !peers.is_empty())
+    }
+
     /// Run the Sentinel background task.
     ///
     /// This function runs indefinitely, waking up at the configured interval
@@ -420,8 +428,11 @@ impl Sentinel {
 
             // Check all peers for time-based offline bans
             // This triggers repairs for peers that have been offline too long
-            self.check_offline_bans(now, &mut repairs_queued_this_cycle)
-                .await;
+            // With no connection at all, the outage is most likely ours: wait for the next cycle.
+            if self.own_node_is_connected().await {
+                self.check_offline_bans(now, &mut repairs_queued_this_cycle)
+                    .await;
+            }
         }
     }
 }
