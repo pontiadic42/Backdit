@@ -292,7 +292,7 @@ impl HostService {
                     .is_some_and(|s| s.is_cryptographically_banned(now));
                 let peer_unreachable = peer_stats
                     .as_ref()
-                    .is_some_and(|s| s.is_currently_unreachable);
+                    .is_some_and(|s| s.was_recently_unreachable(now));
                 let starter_loan_eligible =
                     !peer_zero_storage && !relayed_only && !peer_unreachable;
                 let usable_bytes = storage_cfg.usable_capacity_bytes_for(full_cfg.network.profile);
