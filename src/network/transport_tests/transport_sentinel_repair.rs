@@ -67,6 +67,66 @@ async fn production_audit_background_verifies_and_enforces_metered_mode() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_that_returns_after_being_offline_is_audited_again() {
+    use crate::controller::placements::OwnerTransfers;
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let host = Disk::new(161).launch(false).await;
+        let owner = Disk::new(162).launch(false).await;
+        let pool = owner_pool(&owner, &host).await;
+        let transfers = OwnerTransfers::new(
+            owner.disk.identity.clone(),
+            owner.db.clone(),
+            pool.clone(),
+            owner.workers.clone(),
+        );
+        let bytes: Arc<[u8]> = Arc::from(b"RETURNING_HOST_".repeat(64));
+        let journal = transfers
+            .prepare_store(owner_intent(&host, &bytes))
+            .await
+            .unwrap();
+        transfers.apply_store(journal, bytes).await.unwrap();
+
+        // The host passed its last audit 30 hours ago, was then unreachable, and is back now.
+        let now = crate::common::time::unix_timestamp().unwrap();
+        let peer = host.peer().to_bytes();
+        let mut stats = crate::metadata::PeerStats {
+            last_seen: now,
+            last_successful_audit: now - 30 * 3600,
+            last_audit_timestamp: now - 5 * 3600,
+            offline_repairs_queued: true,
+            ..Default::default()
+        };
+        stats.record_availability_sample(false);
+        assert!(stats.is_offline(now));
+        owner.db.put_peer(&peer, &stats).unwrap();
+
+        crate::sentinel::Sentinel::new(
+            owner.db.clone(),
+            owner.network.handle.clone(),
+            owner.disk.config.clone(),
+        )
+        .with_identity_bundle(owner.disk.identity.clone())
+        .with_placement_pool(pool)
+        .run_risk_based_audits(now)
+        .await;
+
+        let stats = owner.db.get_peer(&peer).unwrap().unwrap();
+        assert!(
+            !stats.is_offline(now),
+            "a passed audit clears the offline mark"
+        );
+        assert!(!stats.offline_repairs_queued);
+
+        drop(transfers);
+        owner.stop().await;
+        host.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sentinel_risk_audits_populate_stats_hosts_health_and_audit_coverage() {
     tokio::time::timeout(Duration::from_secs(180), async {
         let mut hosts = Vec::new();
