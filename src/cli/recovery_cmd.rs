@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use backdit::config::BackditConfig;
-use backdit::identity::IdentityBundle;
+use backdit::identity::{IdentityBundle, IdentityError};
 use backdit::metadata::MetadataDb;
 use backdit::network::start_network_runtime;
 use backdit::paths;
@@ -426,6 +426,15 @@ fn run_restore(
         Some(p) => p,
         None => paths::try_data_dir().context("Failed to determine data directory")?,
     };
+
+    // Settle which account is restored, and refuse mismatches, before changing anything.
+    let bundle_path =
+        paths::try_identity_bundle_path().context("Failed to determine identity path")?;
+    let identity = restore_identity(&bundle_path, &resolved_data_dir, &parsed_mnemonic)?;
+    if let Some(ckpt) = parsed_checkpoint {
+        ckpt.verify_account(identity.account().account_id())
+            .context("Recovery checkpoint does not match restored account")?;
+    }
     std::fs::create_dir_all(&resolved_data_dir)?;
 
     let config_path = BackditConfig::try_default_config_path()
@@ -470,20 +479,6 @@ fn run_restore(
     );
 
     let runtime_config = Arc::new(RuntimeConfig::new(config, &config_path)?);
-
-    let now = backdit::common::time::unix_timestamp().unwrap_or(0);
-    let identity = match paths::try_identity_bundle_path() {
-        Ok(bundle_path) if bundle_path.exists() => match IdentityBundle::load(&bundle_path) {
-            Ok(loaded) => loaded,
-            Err(_) => IdentityBundle::from_mnemonic(&parsed_mnemonic, now)?,
-        },
-        _ => IdentityBundle::from_mnemonic(&parsed_mnemonic, now)?,
-    };
-
-    if let Some(ckpt) = parsed_checkpoint {
-        ckpt.verify_account(identity.account().account_id())
-            .context("Recovery checkpoint does not match restored account")?;
-    }
 
     let node_keypair = identity.device_keypair().clone();
     let cancel = CancellationToken::new();
@@ -571,9 +566,7 @@ fn run_restore(
 
     // Ensure the restored identity bundle, storage dirs, and default config.toml are persisted
     // so `backdit daemon` boots initialized immediately without manual setup (#2).
-    if let Ok(bundle_path) = paths::try_identity_bundle_path()
-        && !bundle_path.exists()
-    {
+    if !bundle_path.exists() {
         if let Some(parent) = bundle_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -629,6 +622,48 @@ fn run_restore(
     );
 
     Ok(())
+}
+
+/// Pick the identity to restore: always the account the 24 words name.
+///
+/// An installed identity is reused only when it is that same account, which keeps this
+/// computer's device key. Any other identity or data folder is left alone and refused,
+/// because the restore replaces `metadata.redb`.
+fn restore_identity(
+    bundle_path: &std::path::Path,
+    data_dir: &std::path::Path,
+    mnemonic: &bip39::Mnemonic,
+) -> Result<IdentityBundle> {
+    let now = backdit::common::time::unix_timestamp().unwrap_or(0);
+    let from_words = IdentityBundle::from_mnemonic(mnemonic, now)?;
+    let account_id = from_words.account().account_id();
+
+    let identity = match IdentityBundle::load(bundle_path) {
+        Ok(installed) if installed.account().account_id() == account_id => installed,
+        Ok(_) => bail!(
+            "The identity at {} belongs to a different account than these 24 words. Nothing was changed. To restore this account next to it, use a separate --config-dir and --data-dir.",
+            bundle_path.display()
+        ),
+        Err(IdentityError::NotFound { .. }) => from_words,
+        Err(err) => bail!(
+            "The identity at {} cannot be read: {err}. Nothing was changed. Fix the file, or move it aside and run this command again to recreate it from the 24 words.",
+            bundle_path.display()
+        ),
+    };
+
+    let marker_path = data_dir.join("account.id");
+    match std::fs::read_to_string(&marker_path) {
+        Ok(marker) if marker.trim() != account_id.to_string() => bail!(
+            "The data folder {} holds another account's data. Nothing was changed. Use a different --data-dir.",
+            data_dir.display()
+        ),
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("Failed to read {}", marker_path.display()));
+        }
+    }
+    Ok(identity)
 }
 
 fn apply_recovery_peers(config: &mut BackditConfig, peers: Vec<String>) {
@@ -741,6 +776,26 @@ mod tests {
         apply_recovery_peers(&mut config, vec![peer_multiaddr.clone()]);
         assert_eq!(config.network.bootnodes, vec![peer_multiaddr]);
         assert!(config.network.friends.is_empty());
+    }
+
+    #[test]
+    fn restore_keeps_installed_device_key_for_the_same_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle_path = dir.path().join("identity.bundle");
+        let mnemonic = backdit::identity::generate_mnemonic().unwrap();
+
+        // Clean machine: the words alone decide.
+        let fresh = restore_identity(&bundle_path, dir.path(), &mnemonic).unwrap();
+        fresh.save(&bundle_path).unwrap();
+        backdit::init::write_storage_account_marker(dir.path(), fresh.account().account_id())
+            .unwrap();
+
+        let reused = restore_identity(&bundle_path, dir.path(), &mnemonic).unwrap();
+        assert_eq!(reused.account().account_id(), fresh.account().account_id());
+        assert_eq!(
+            reused.device_keypair().public(),
+            fresh.device_keypair().public()
+        );
     }
 
     #[test]
