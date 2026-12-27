@@ -162,7 +162,10 @@ impl MetadataDb {
 
             let mut bilateral_table = txn.open_table(TABLE_BILATERAL_LEDGER)?;
             let mut file_usage: HashMap<AccountId, u64> = HashMap::new();
-            for p in &payload.placements {
+            // Includes backups made before the index was restored.
+            let placements = txn.open_table(TABLE_PLACEMENTS)?;
+            for entry in placements.iter()? {
+                let p: PlacementRecord = deserialize(entry?.1.value())?;
                 if p.state == PlacementState::Committed
                     && let Some(host) = &p.host
                 {

@@ -264,6 +264,7 @@ async fn run_owned_node_with_tray(
         });
     }
     {
+        let controller = controller.clone();
         let db = db.clone();
         let handle = handle.clone();
         let bundle = bundle.clone();
@@ -272,15 +273,28 @@ async fn run_owned_node_with_tray(
         let allow_degraded_hosts = config.network.allows_degraded_hosts();
         tasks.spawn(async move {
             let mut backoff = Duration::from_secs(5);
-            if !marker.exists() || !ready_after(&stop, Duration::from_secs(3)).await {
+            let Ok(recovered) = std::fs::metadata(&marker) else {
+                return;
+            };
+            // New backups must not replace the index before it is restored.
+            let recovered_at = recovered
+                .modified()
+                .ok()
+                .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(now_ts, |at| at.as_secs());
+            if let Err(error) = db.set_recovery_restore_pending(recovered_at) {
+                tracing::warn!(%error, "Could not save recovery state");
+            }
+            if !ready_after(&stop, Duration::from_secs(3)).await {
                 return;
             }
             loop {
                 if !marker.exists() || stop.is_cancelled() {
                     return;
                 }
-                match db.list_files() {
-                    Ok(files) if !files.is_empty() => {
+                // Only a known index means that nothing is left to restore. New backups do not.
+                match db.load_local_recovery_state() {
+                    Ok(state) if state.published_root.is_some() => {
                         let _ = std::fs::remove_file(&marker);
                         return;
                     }
@@ -316,6 +330,9 @@ async fn run_owned_node_with_tray(
                             files = payload.files.len(),
                             "Restored account recovery metadata"
                         );
+                        if db.is_capsule_dirty().unwrap_or(false) {
+                            controller.mark_capsule_dirty();
+                        }
                         return;
                     }
                     Err(error) => {
@@ -817,5 +834,69 @@ mod tests {
         assert!(udp_buffer_advisory_message(Some(7_500_000), Some(212_992)).is_some());
         assert!(udp_buffer_advisory_message(Some(7_500_000), Some(7_500_000)).is_none());
         assert!(udp_buffer_advisory_message(None, None).is_none());
+    }
+
+    #[tokio::test]
+    async fn new_backups_do_not_cancel_the_restore_of_a_recovered_account() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let free_port = || {
+            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            socket.local_addr().unwrap().port()
+        };
+        let mut config = BackditConfig::default();
+        config.network.port = free_port();
+        config.network.pow_difficulty = 8;
+        config.network.bootnodes.clear();
+        config.network.allow_local_peers = Some(true);
+        config.network.enable_upnp = Some(false);
+        config.storage.data_dir = data.clone();
+        config.storage.chunks_dir = data.join("chunks");
+        let config_path = temp.path().join("config.toml");
+        config.save_to(&config_path).unwrap();
+        let words = backdit::identity::generate_mnemonic().unwrap();
+        let now = backdit::common::time::unix_timestamp().unwrap();
+        let bundle = Arc::new(IdentityBundle::from_mnemonic(&words, now).unwrap());
+        let account = bundle.account().account_id().to_string();
+        std::fs::write(data.join("account.id"), account).unwrap();
+        let marker = data.join(".needs_cloud_header_sync");
+        std::fs::write(&marker, []).unwrap();
+        let db = MetadataDb::open(&data.join("metadata.redb"), &config.metadata).unwrap();
+        db.put_file(&backdit::metadata::FileManifest {
+            storage: backdit::metadata::FileStorage::Direct,
+            profile: backdit::metadata::StripeProfile::new(64).unwrap(),
+            id: uuid::Uuid::new_v4(),
+            name: "nightly.tar".into(),
+            size: 0,
+            content_hash: [1; 32],
+            nonce: [2; 24],
+            merkle_root: [3; 32],
+            created_at: now,
+            expires_at: None,
+        })
+        .unwrap();
+        db.shutdown().unwrap();
+        drop(db);
+        let owner = Arc::new(RuntimeConfig::new(config, &config_path).unwrap());
+        let cancel = CancellationToken::new();
+        let node = tokio::spawn(run_owned_node_with_tray(
+            owner,
+            bundle,
+            cancel.clone(),
+            free_port(),
+            true,
+            false,
+            None,
+        ));
+        // The first check comes three seconds after the start.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(marker.exists(), "the old file list would never be restored");
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(15), node)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }

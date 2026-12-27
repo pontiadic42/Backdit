@@ -554,7 +554,7 @@ export function Settings({ onSignOut }: SettingsProps) {
                 norm.code === 'conflict' &&
                 !replace &&
                 window.confirm(
-                    `${norm.message}.\n\nReplace the other computer's index with the one from this computer?`
+                    `${norm.message}.\n\nReplace that index with the one from this computer?`
                 )
             ) {
                 await publishRecovery(true);
