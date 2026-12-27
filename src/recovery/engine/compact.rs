@@ -68,6 +68,11 @@ pub(super) async fn cleanup_pending_recovery_retirements_with_pool(
     }
 
     if !local_state.staged_segments.is_empty() {
+        // A host may already have the root of that publish, which must stay recognisable as ours.
+        let staged = &local_state.staged_segments;
+        metadata
+            .record_unfinished_recovery_segments(staged.iter().map(|s| s.segment_ref.segment_id))
+            .map_err(RecoveryError::MetadataError)?;
         for seg in local_state.staged_segments.drain(..) {
             for (host, receipt) in seg.shard_receipts {
                 local_state

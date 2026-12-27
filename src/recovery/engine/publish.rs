@@ -1,7 +1,7 @@
 use super::*;
 use crate::recovery::segment::{
     ROOT_BODY_VERSION, RecoveryPublishConfig, RecoveryRootBody, SealedSegment,
-    partition_payload_into_segments, seal_root_capsule, seal_segment,
+    partition_payload_into_segments, seal_root_capsule, seal_segment, unseal_root_capsule,
 };
 use compact::{cleanup_pending_recovery_retirements_with_pool, retire_old_placements};
 
@@ -373,6 +373,7 @@ async fn refuse_to_replace_newer_index(
     pool: &PlacementClientPool,
     cursor: &ReplicaCandidateCursor,
     known_sequence: u64,
+    own_segments: &HashSet<Uuid>,
 ) -> Result<(), RecoveryError> {
     let locator = compute_capsule_locator(identity.account());
     let known_sequence = known_sequence.max(
@@ -384,7 +385,9 @@ async fn refuse_to_replace_newer_index(
 
     let connected = async {
         join_all(cursor.replica_clients.iter().map(|client| {
-            tokio::time::timeout(NEWER_INDEX_CHECK_TIMEOUT, client.capsule_header(locator))
+            tokio::time::timeout(NEWER_INDEX_CHECK_TIMEOUT, async {
+                Ok((Arc::clone(client), client.capsule_header(locator).await?))
+            })
         }))
         .await
     };
@@ -406,7 +409,9 @@ async fn refuse_to_replace_newer_index(
                 .take(MAX_CAPSULE_REPLICAS)
                 .map(|peer| {
                     tokio::time::timeout(NEWER_INDEX_CHECK_TIMEOUT, async move {
-                        pool.discover(peer).await?.capsule_header(locator).await
+                        let client = pool.discover(peer).await?;
+                        let header = client.capsule_header(locator).await?;
+                        Ok::<_, crate::network::NetworkError>((client, header))
                     })
                 }),
         )
@@ -414,19 +419,66 @@ async fn refuse_to_replace_newer_index(
     };
     let (connected, advertised) = tokio::join!(connected, advertised);
 
-    let newest = connected
+    let mut newer: Vec<_> = connected
         .into_iter()
         .chain(advertised)
-        .filter_map(|reply| reply.ok()?.ok()?)
-        .filter(|header| {
+        .filter_map(|reply| {
+            let (client, header) = reply.ok()?.ok()?;
+            Some((client, header?))
+        })
+        .filter(|(_, header)| {
             header.sequence > known_sequence && !attempted.contains(&header.canonical_hash())
         })
-        .map(|header| header.sequence)
-        .max();
-    match newest {
-        Some(sequence) => Err(RecoveryError::NewerIndexElsewhere { sequence }),
+        .collect();
+    newer.sort_by_key(|(_, header)| std::cmp::Reverse(header.sequence));
+
+    let mut ours = HashSet::new();
+    for (client, header) in &newer {
+        if ours.contains(&header.canonical_hash()) {
+            continue;
+        }
+        match holds_only_segments(identity, client, header, own_segments).await {
+            Some(true) => ours.insert(header.canonical_hash()),
+            Some(false) => break,
+            // Another host may be able to hand over the same root.
+            None => continue,
+        };
+    }
+    match newer
+        .iter()
+        .find(|(_, header)| !ours.contains(&header.canonical_hash()))
+    {
+        Some((_, header)) => Err(RecoveryError::NewerIndexElsewhere {
+            sequence: header.sequence,
+        }),
         None => Ok(()),
     }
+}
+
+/// Whether the root with this `header` refers to nothing but `own_segments`, or `None` if this
+/// host does not hand it over.
+///
+/// Backdit up to v0.1.23 did not remember which roots it had sent. If it stopped before a host
+/// confirmed one, only the segments show that the root came from this installation.
+async fn holds_only_segments(
+    identity: &IdentityBundle,
+    client: &PlacementClient,
+    header: &crate::recovery::capsule::RecoveryCapsuleHeader,
+    own_segments: &HashSet<Uuid>,
+) -> Option<bool> {
+    let fetched =
+        tokio::time::timeout(NEWER_INDEX_CHECK_TIMEOUT, client.capsule_ciphertext(header)).await;
+    let ciphertext = fetched.ok()?.ok()??;
+    let (header, account) = (header.clone(), identity.account().clone());
+    // Which hosts hold the segments does not matter here.
+    let root = tokio::task::spawn_blocking(move || {
+        unseal_root_capsule(&header, &ciphertext, &account, true)
+    })
+    .await
+    .ok()?
+    .ok()?;
+    let mut segments = root.segments.iter();
+    Some(segments.all(|segment| own_segments.contains(&segment.segment_id)))
 }
 
 fn build_root_body(
@@ -605,8 +657,26 @@ pub(super) async fn publish_recovery_capsule_internal(
         .max(local_state.last_published_sequence);
     let sequence = next_capsule_sequence(known_sequence);
     if !publish_cfg.replace_newer_index {
-        refuse_to_replace_newer_index(identity, metadata, network, pool, &cursor, known_sequence)
-            .await?;
+        let mut own_segments: HashSet<Uuid> = local_state
+            .active_segments
+            .iter()
+            .chain(&local_state.staged_segments)
+            .map(|segment| segment.segment_ref.segment_id)
+            .collect();
+        own_segments.extend(
+            run_db_blocking(|| metadata.unfinished_recovery_segments())
+                .map_err(RecoveryError::MetadataError)?,
+        );
+        refuse_to_replace_newer_index(
+            identity,
+            metadata,
+            network,
+            pool,
+            &cursor,
+            known_sequence,
+            &own_segments,
+        )
+        .await?;
     }
     let now = current_time().map_err(|e| RecoveryError::InvalidBackup(e.to_string()))?;
 

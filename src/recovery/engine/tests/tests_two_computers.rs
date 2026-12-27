@@ -240,6 +240,45 @@ async fn second_computer_with_the_same_words_cannot_silently_replace_the_index()
     second.publish().await.unwrap();
 }
 
+/// v0.1.23 did not record which roots it sent. When it stopped before it noted the publish, the
+/// first start of a newer version has to recognise that root by its segments.
+#[tokio::test]
+async fn an_index_that_an_older_version_did_not_finish_is_recognised_as_our_own() {
+    let swarm = Swarm::new(340).await;
+    let computer = swarm.computer(42, "computer");
+    computer.add_file("one.txt");
+    computer.publish().await.unwrap();
+
+    for cleaned_up_first in [false, true] {
+        computer.add_file("two.txt");
+        swarm.lose_capsule_replies.store(true, Ordering::Relaxed);
+        computer.publish().await.unwrap_err();
+        swarm.lose_capsule_replies.store(false, Ordering::Relaxed);
+        computer.db.clear_attempted_recovery_roots().unwrap();
+        if cleaned_up_first {
+            // The maintenance cycle may run before the next publish.
+            let (identity, network) = (&computer.identity, &computer.network);
+            cleanup_pending_recovery_retirements(identity, &computer.db, network, None)
+                .await
+                .unwrap();
+        }
+        computer.publish().await.unwrap();
+    }
+    let unfinished = computer.db.unfinished_recovery_segments().unwrap();
+    assert!(unfinished.is_empty());
+
+    // An index with a segment from elsewhere is still not replaced.
+    let successor = swarm.computer(42, "successor");
+    successor.restore(Default::default()).await.unwrap();
+    successor.add_file("three.txt");
+    successor.publish().await.unwrap();
+    computer.add_file("four.txt");
+    assert!(matches!(
+        computer.publish().await,
+        Err(RecoveryError::NewerIndexElsewhere { .. })
+    ));
+}
+
 #[tokio::test]
 async fn own_index_is_recognised_after_lost_replies_and_a_deliberately_old_restore() {
     let swarm = Swarm::new(320).await;
