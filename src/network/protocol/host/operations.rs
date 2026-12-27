@@ -66,7 +66,7 @@ impl HostService {
         if matches!(
             body,
             RequestOperation::Store { .. } | RequestOperation::StoreCapsule { .. }
-        ) && !self.objects.is_attached().await
+        ) && !self.hosting_drive_ready(now).await
         {
             // A definite refusal lets the owner pick another host. An internal error would
             // leave it unsure whether the piece was stored, which pauses its whole upload.

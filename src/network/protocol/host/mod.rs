@@ -237,12 +237,18 @@ impl InFlightBootstrapReservations {
     }
 }
 
+/// How long to wait for a hosting drive that was missing at startup, for example on a NAS that
+/// starts Backdit before it mounts its drives. After that the drive counts as replaced.
+const LOST_DRIVE_WAIT_SECS: u64 = 24 * 60 * 60;
+
 pub struct HostService {
     pub(super) identity: Arc<IdentityBundle>,
     pub(super) metadata: Arc<MetadataDb>,
     pub(super) objects: HostedObjectStore,
     /// Most recorded pieces were already gone when this node started.
     drive_lost_at_open: bool,
+    /// While set, the drive may still be mounted later and would then hide new pieces.
+    awaiting_drive_until: Option<u64>,
     pub(super) admission: Arc<Admission>,
     workers: WorkerSet,
     pub(super) cpu: PlacementCpu,
@@ -311,12 +317,22 @@ impl HostService {
             .count() as u64;
         let present = objects.usage().await.map_err(object_error)?.object_count;
         let drive_lost_at_open = present < recorded.div_ceil(2);
+        let now = current_time()?;
+        let db = metadata.clone();
+        let awaiting_drive_until = workers
+            .spawn_blocking(move || db.track_lost_hosting_drive(drive_lost_at_open, now))
+            .await
+            .map_err(|_| invalid())?
+            .map_err(metadata_error)?
+            .map(|since| since.saturating_add(LOST_DRIVE_WAIT_SECS))
+            .filter(|until| *until > now);
         if drive_lost_at_open {
             tracing::error!(
                 recorded,
                 present,
                 root = %objects.root().display(),
-                "Most hosted pieces are missing; is the hosting drive connected?"
+                accepts_new_pieces_after = ?awaiting_drive_until,
+                "Most hosted pieces are missing; connect the hosting drive and restart Backdit"
             );
         }
         let admission = Arc::new(Admission::with_max_ready_sessions(
@@ -329,6 +345,7 @@ impl HostService {
             metadata,
             objects,
             drive_lost_at_open,
+            awaiting_drive_until,
             admission,
             cpu: PlacementCpu::with_workers(workers.clone()),
             workers,
@@ -352,6 +369,13 @@ impl HostService {
     /// by that one piece having been dropped.
     pub(super) async fn hosting_drive_lost(&self) -> bool {
         self.drive_lost_at_open || !self.objects.is_attached().await
+    }
+
+    /// Whether the folder for new pieces is the right one, and not an empty mount point on the
+    /// system disk whose drive is not mounted yet.
+    pub(super) async fn hosting_drive_ready(&self, now: u64) -> bool {
+        self.awaiting_drive_until.is_none_or(|until| now >= until)
+            && self.objects.is_attached().await
     }
 
     pub(crate) fn is_zero_storage(&self) -> bool {
