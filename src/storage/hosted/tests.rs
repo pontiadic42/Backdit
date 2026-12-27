@@ -812,3 +812,50 @@ async fn store_capsule_supersession_succeeds_on_nearly_full_host_when_net_growth
 
     workers.shutdown(Duration::from_secs(5)).await.unwrap();
 }
+
+#[tokio::test]
+async fn startup_check_reads_headers_only_and_still_counts_damaged_pieces() {
+    use super::reconcile::header_matches;
+    for encrypted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = BackditConfig::default();
+        config.storage.host_store_encryption = encrypted;
+        let config = Arc::new(RuntimeConfig::new(config, &dir.path().join("config.toml")).unwrap());
+        let open = || {
+            HostedObjectStore::open(
+                dir.path().join("hosted"),
+                config.clone(),
+                WorkerSet::new(CancellationToken::new()),
+            )
+        };
+        let store = open().await.unwrap();
+        let a = object(PlacementId::random());
+        store.put(a.clone()).await.unwrap();
+        let used = store.usage().await.unwrap().committed_bytes;
+        let path = object_path(store.root(), a.placement_id);
+        let intact = fs::read(&path).unwrap();
+        let matches = |bytes: &[u8]| {
+            fs::write(&path, bytes).unwrap();
+            header_matches(&path, a.placement_id, &store.inner.codec).unwrap_or(false)
+        };
+        assert!(matches(&intact));
+        let mut other_version = intact.clone();
+        other_version[9] ^= 1;
+        assert!(!matches(&other_version));
+        assert!(!matches(&intact[..100]));
+        assert!(!matches(&[]));
+
+        // Damage inside the piece is not looked for at startup, but is caught when it is read.
+        let mut damaged = intact.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(matches(&damaged));
+        drop(store);
+        let reopened = open().await.unwrap();
+        let usage = reopened.usage().await.unwrap();
+        assert_eq!((usage.object_count, usage.committed_bytes), (1, used));
+        assert!(matches!(
+            reopened.get_sealed(a.placement_id).await,
+            Err(HostedStorageError::InvalidObject(_))
+        ));
+    }
+}

@@ -247,9 +247,8 @@ impl HostedObjectStore {
                 if let Some(hook) = inner.before_publish.lock().unwrap().take() {
                     hook(&tmp)?;
                 }
-                // Link publishes atomically without replacing an immutable placement.
-                // Same filesystem siblings; unsupported hard links fail, never overwrite.
-                fs::hard_link(&tmp, &path)?;
+                // Publishes atomically without replacing an immutable placement.
+                super::publish_new(&tmp, &path)?;
                 // Publication has happened: always account for the committed file,
                 // including directory-sync failures. Reopen reconciles the disk truth.
                 inventory.bytes = inventory

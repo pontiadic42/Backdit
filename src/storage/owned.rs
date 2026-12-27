@@ -223,7 +223,7 @@ fn publish_shard(inner: &Inner, hash: &[u8; 32], data: &[u8]) -> io::Result<()> 
     file.write_all(data)?;
     file.sync_all()?;
     drop(file);
-    fs::hard_link(&tmp, &path)?;
+    super::publish_new(&tmp, &path)?;
     drop(guard);
     sync_directory(parent)?;
     sync_directory(&inner.root)

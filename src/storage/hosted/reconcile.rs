@@ -116,6 +116,35 @@ pub(super) fn read_object(
     }
     Ok(Some(object))
 }
+/// Startup check of one stored object: its headers and length, not its content.
+///
+/// Reading and hashing every piece would take hours on a drive with terabytes of them.
+/// Content is still verified in full whenever a piece is read or audited.
+pub(super) fn header_matches(
+    path: &Path,
+    id: PlacementId,
+    codec: &crate::storage::outer::DiskCodec,
+) -> std::io::Result<bool> {
+    let mut file = File::open(path)?;
+    let stored = file.metadata()?.len();
+    if stored > codec.stored_size((MAX_SEALED_BYTES + HEADER_BYTES) as u64)
+        || stored < codec.stored_size(HEADER_BYTES as u64)
+    {
+        return Ok(false);
+    }
+    let mut header = [0; HEADER_BYTES];
+    file.read_exact(&mut header)?;
+    if let Some(matches) = codec.wrapper_matches(&header) {
+        // The inner frame is encrypted, so the wrapper is all that can be checked cheaply.
+        return Ok(matches);
+    }
+    Ok(&header[..8] == MAGIC
+        && header[8..10] == VERSION.to_be_bytes()
+        && header[10..42] == *id.as_bytes()
+        && crate::common::bytes::read_u64_be(&header, 106)
+            .and_then(|size| size.checked_add(HEADER_BYTES as u64))
+            == Some(stored))
+}
 pub(super) fn reconcile(
     root: &Path,
     codec: &crate::storage::outer::DiskCodec,
@@ -171,6 +200,15 @@ pub(super) fn reconcile(
             if suffix != "hosted" {
                 return Err(HostedStorageError::InvalidObject("unknown object suffix"));
             }
+            if header_matches(&entry.path(), id, codec).unwrap_or(false) {
+                inventory.bytes = inventory
+                    .bytes
+                    .checked_add(entry.metadata()?.len())
+                    .ok_or(HostedStorageError::QuotaExceeded)?;
+                inventory.count += 1;
+                continue;
+            }
+            // Something is off: the full read tells damage from an unsupported version.
             match read_object(&entry.path(), id, codec) {
                 Ok(Some(object)) => {
                     inventory.bytes = inventory
