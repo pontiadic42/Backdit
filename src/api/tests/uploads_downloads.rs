@@ -498,6 +498,61 @@ async fn http_byte_range_download_200_206_and_416() {
         .unwrap();
 }
 
+/// A download is dropped when the browser tab closes, and cut off when Backdit stops. Neither may
+/// leave an entry that looks like a download still running.
+#[tokio::test]
+async fn interrupted_downloads_are_shown_as_failed() {
+    use crate::metadata::{FileManifest, FileStorage, StripeProfile, TransferStatus};
+
+    let (temp, state, _token, _app, workers) = make_test_api_with_controller(false).await;
+    let manifest = FileManifest {
+        storage: FileStorage::Direct,
+        profile: StripeProfile::default(),
+        id: uuid::Uuid::new_v4(),
+        name: "holiday.jpg".into(),
+        size: 1024,
+        content_hash: [1; 32],
+        nonce: [2; 24],
+        merkle_root: [3; 32],
+        created_at: 1,
+        expires_at: None,
+    };
+    state.db.put_file(&manifest).unwrap();
+    let controller = state.controller.read().await.clone().unwrap();
+    {
+        let mut download = std::pin::pin!(
+            controller.download_file(manifest.id, temp.path().join("restored/holiday.jpg"))
+        );
+        assert!(futures::poll!(&mut download).is_pending());
+        assert_eq!(
+            state.db.list_all_transfers().unwrap()[0].status,
+            TransferStatus::InProgress
+        );
+    }
+    let stopped = state.db.list_all_transfers().unwrap().remove(0);
+    assert_eq!(stopped.status, TransferStatus::Failed);
+    assert!(stopped.error.is_some());
+
+    // What a crash leaves behind. Uploads do continue, so those stay as they are.
+    let mut download = stopped.clone();
+    download.status = TransferStatus::InProgress;
+    download.error = None;
+    let mut upload = download.clone();
+    upload.id = uuid::Uuid::new_v4();
+    upload.direction = crate::metadata::TransferDirection::Upload;
+    state.db.put_transfer(&download).unwrap();
+    state.db.put_transfer(&upload).unwrap();
+    state.db.fail_interrupted_downloads().unwrap();
+    let status = |id| state.db.get_transfer(&id).unwrap().unwrap().status;
+    assert_eq!(status(download.id), TransferStatus::Failed);
+    assert_eq!(status(upload.id), TransferStatus::InProgress);
+
+    workers
+        .shutdown(std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn upload_local_rejects_protected_backdit_roots_with_403() {
     use axum::http::StatusCode;
