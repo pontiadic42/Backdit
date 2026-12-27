@@ -149,6 +149,20 @@ impl Controller {
             .await
     }
 
+    /// Like [`Self::upload_local_file_with_profile`], but records the transfer under
+    /// `transfer_id` so the caller can follow exactly this upload.
+    pub async fn upload_local_file_as_transfer(
+        &self,
+        transfer_id: Uuid,
+        path: PathBuf,
+        name: Option<String>,
+        profile: crate::metadata::StripeProfile,
+        target_file_id: Option<Uuid>,
+    ) -> Result<Uuid, ControllerError> {
+        self.upload_source_as_transfer(transfer_id, path, name, profile, None, target_file_id, true)
+            .await
+    }
+
     pub(crate) async fn upload_pack_file(
         &self,
         path: PathBuf,
@@ -221,6 +235,29 @@ impl Controller {
         target_file_id: Option<Uuid>,
         persist_local_source: bool,
     ) -> Result<Uuid, ControllerError> {
+        self.upload_source_as_transfer(
+            Uuid::new_v4(),
+            path,
+            name,
+            profile,
+            pack,
+            target_file_id,
+            persist_local_source,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_source_as_transfer(
+        &self,
+        transfer_id: Uuid,
+        path: PathBuf,
+        name: Option<String>,
+        profile: crate::metadata::StripeProfile,
+        pack: Option<crate::packs::PackRecord>,
+        target_file_id: Option<Uuid>,
+        persist_local_source: bool,
+    ) -> Result<Uuid, ControllerError> {
         profile.validate()?;
         self.check_transfer_running()?;
         let path = self
@@ -267,7 +304,7 @@ impl Controller {
         };
         backup.validate()?;
         let mut transfer = TransferProgress {
-            id: Uuid::new_v4(),
+            id: transfer_id,
             file_id: Some(backup.file_id),
             direction: TransferDirection::Upload,
             status: TransferStatus::InProgress,

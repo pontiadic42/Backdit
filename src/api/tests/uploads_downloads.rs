@@ -185,6 +185,8 @@ async fn local_path_upload_validation_and_download_local_traversal_and_dispatch(
     assert_eq!(ok_file_json["accepted"], true);
     assert_eq!(ok_file_json["kind"], "file");
     assert_eq!(ok_file_json["queued_files"], 1);
+    let transfer_id = ok_file_json["transfer_id"].as_str().unwrap();
+    assert!(uuid::Uuid::parse_str(transfer_id).is_ok());
 
     // 4. Local-path download validation: insert a manifest, then test traversal & overwrite & dispatch
     let file_id = uuid::Uuid::new_v4();

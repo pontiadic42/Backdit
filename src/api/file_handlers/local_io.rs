@@ -306,6 +306,7 @@ pub async fn upload_local(
         .and_then(|m| crate::metadata::StripeProfile::new(m).ok())
         .unwrap_or_else(|| controller.default_stripe_profile());
     let overwrite_id = payload.overwrite_file_id;
+    let transfer_id = uuid::Uuid::new_v4();
 
     let target = state
         .workers
@@ -395,7 +396,13 @@ pub async fn upload_local(
             let ctrl = controller.clone();
             state.workers.spawn(async move {
                 if let Err(error) = ctrl
-                    .upload_local_file_with_profile(path.clone(), Some(name), profile, overwrite_id)
+                    .upload_local_file_as_transfer(
+                        transfer_id,
+                        path.clone(),
+                        Some(name),
+                        profile,
+                        overwrite_id,
+                    )
                     .await
                 {
                     tracing::warn!(path = %path.display(), %error, "Background local-path upload failed");
@@ -431,6 +438,7 @@ pub async fn upload_local(
         StatusCode::ACCEPTED,
         Json(LocalUploadResponse {
             accepted: true,
+            transfer_id: (kind == "file").then(|| transfer_id.to_string()),
             kind,
             path: display_path,
             queued_files,
