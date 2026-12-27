@@ -488,6 +488,60 @@ async fn production_file_private_resume_preserves_unknown_placement_and_rejects_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_file_paused_uploads_finish_once_a_host_or_drive_is_back() {
+    use crate::metadata::TransferStatus;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let host = Disk::new(181).launch(true).await;
+        let owner = private_owner_disk(182, &host).launch(true).await;
+        let controller = file_controller(&owner).await;
+        let profile = crate::metadata::StripeProfile::new(16).unwrap();
+        let drive = owner.disk.temp.path().join("drive");
+        std::fs::create_dir(&drive).unwrap();
+        for name in ["first.txt", "second.txt"] {
+            std::fs::write(drive.join(name), name).unwrap();
+            assert!(
+                controller
+                    .upload_local_file_with_profile(drive.join(name), None, profile, None)
+                    .await
+                    .is_err()
+            );
+        }
+        let states = || {
+            let transfers = owner.db.list_all_transfers().unwrap();
+            transfers.into_iter().map(|t| t.status).collect::<Vec<_>>()
+        };
+        let stop = tokio_util::sync::CancellationToken::new();
+        // Startup: no host has connected yet.
+        assert_eq!(controller.resume_unfinished_uploads(&stop).await, 0);
+        assert_eq!(states(), [TransferStatus::Paused, TransferStatus::Paused]);
+
+        owner_pool(&owner, &host)
+            .await
+            .discover(host.peer())
+            .await
+            .unwrap();
+        // The host is back, but the drive with the originals is unplugged.
+        let unplugged = owner.disk.temp.path().join("unplugged");
+        std::fs::rename(&drive, &unplugged).unwrap();
+        assert_eq!(controller.resume_unfinished_uploads(&stop).await, 0);
+        assert_eq!(states(), [TransferStatus::Paused, TransferStatus::Paused]);
+
+        std::fs::rename(&unplugged, &drive).unwrap();
+        assert_eq!(controller.resume_unfinished_uploads(&stop).await, 2);
+        assert_eq!(
+            states(),
+            [TransferStatus::Completed, TransferStatus::Completed]
+        );
+        assert_eq!(owner.db.list_files().unwrap().len(), 2);
+        drop(controller);
+        owner.stop().await;
+        host.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_store_wave_failure_drains_siblings_and_restarts_with_every_original_id() {
     use crate::metadata::{JournalState, PlacementState};
     tokio::time::timeout(Duration::from_secs(300), async {
