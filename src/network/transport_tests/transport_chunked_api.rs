@@ -221,7 +221,8 @@ async fn failed_or_cancelled_restore_leaves_no_decrypted_partial_file() {
         });
         started.await.unwrap();
         assert!(!restore.is_finished());
-        assert_eq!(partial_files(restores.path()).len(), 1);
+        let running = partial_files(restores.path());
+        assert_eq!(running.len(), 1);
         restore.abort();
         assert!(restore.await.unwrap_err().is_cancelled());
         assert_eq!(
@@ -230,6 +231,25 @@ async fn failed_or_cancelled_restore_leaves_no_decrypted_partial_file() {
         );
         assert!(!output.exists());
         release.send(()).unwrap();
+
+        // A killed app cannot clean up by itself, so the next start does.
+        std::fs::write(&running[0], b"RESTORED_PLAINTEXT").unwrap();
+        controller.clean_up_interrupted_restores().await.unwrap();
+        assert_eq!(
+            partial_files(restores.path()),
+            Vec::<std::path::PathBuf>::new()
+        );
+        assert!(owner.db.list_active_transfers().unwrap().is_empty());
+        let interrupted = owner
+            .db
+            .list_all_transfers()
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.status == crate::metadata::TransferStatus::Failed)
+            .find(|t| t.file_name == "partial-source.bin" && t.id != failed.id)
+            .unwrap();
+        assert!(interrupted.error.is_some());
+        assert!(interrupted.source_path.is_none());
 
         drop(controller);
         owner.stop().await;
