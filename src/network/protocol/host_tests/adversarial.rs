@@ -614,6 +614,33 @@ fn signed_capsule_request(
 }
 
 #[tokio::test]
+async fn returning_owner_gets_starter_storage_again_a_day_after_its_last_failed_audit() {
+    let mut cfg = BackditConfig::default();
+    cfg.storage.max_capacity_gb = 100;
+    let f = fixture_with_config(cfg).await;
+    let now = current_time().unwrap();
+    let addr: libp2p::Multiaddr = "/ip4/203.0.113.10/tcp/9010".parse().unwrap();
+    let sid = session(&f.service, &f.owner).await;
+    let peer = f.owner.device_keypair().public().to_peer_id().to_bytes();
+    let db = &f.service.metadata;
+    let store = || {
+        let id = crate::metadata::PlacementId::random();
+        let request = store_request(&f.service, &f.owner, sid, id, b"piece");
+        roundtrip_with_addr(&f.service, &f.owner, request, Some(&addr))
+    };
+
+    // The owner was offline when we last checked our pieces there. They have been moved to other
+    // hosts since, so no audit will ever clear the mark.
+    let unreachable = crate::metadata::OutboundAuditOutcome::Unreachable;
+    db.record_outbound_audit(&peer, unreachable, now - 25 * 3_600)
+        .unwrap();
+    stored(store().await);
+
+    db.record_outbound_audit(&peer, unreachable, now).unwrap();
+    assert_error(store().await, RemoteError::InsufficientCredit);
+}
+
+#[tokio::test]
 async fn test_unbacked_store_capsule_subnet_and_budget_caps() {
     let mut cfg = BackditConfig::default();
     cfg.storage.max_capacity_gb = 1; // 819.2 MiB usable -> 1% clamped to 32 MiB floor
