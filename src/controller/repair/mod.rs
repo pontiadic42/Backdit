@@ -209,6 +209,7 @@ impl Controller {
                 total_audited += 1;
                 let mut passed = false;
                 let mut unreachable_only = false;
+                let mut evicted = false;
                 for attempt in 0..3 {
                     let client = match self.owner_transfers.client(&row).await {
                         Ok(c) => c,
@@ -236,6 +237,13 @@ impl Controller {
                         Err(crate::network::NetworkError::CorruptedPlacement)
                         | Err(crate::network::NetworkError::PlacementAuthenticationFailed) => {
                             unreachable_only = false;
+                            break;
+                        }
+                        Err(crate::network::NetworkError::PlacementRejected(
+                            crate::network::protocol::RemoteError::Evicted,
+                        )) => {
+                            // Neutral, as in the scheduled audits: missing, but not cheating.
+                            evicted = true;
                             break;
                         }
                         Err(err) => {
@@ -273,7 +281,9 @@ impl Controller {
                     }
                 } else {
                     total_failed += 1;
-                    if let Some(host) = &row.host {
+                    if let Some(host) = &row.host
+                        && !evicted
+                    {
                         let entry = peer_tallies
                             .entry(host.device_peer_id.clone())
                             .or_insert((0, 0, 0));

@@ -76,6 +76,23 @@ pub(super) fn check_admission(
     }
     Ok(())
 }
+/// `claim_root` writes this marker once; it disappears together with the drive.
+pub(super) fn root_is_attached(root: &Path) -> bool {
+    fs::read(root.join("store.kind")).is_ok_and(|kind| kind == STORE_KIND)
+}
+/// Refuse to create folders in an empty mount point, which would fill the system disk with
+/// pieces that become unreachable as soon as the hosting drive is mounted again.
+pub(super) fn require_attached(root: &Path) -> Result<(), HostedStorageError> {
+    if root_is_attached(root) {
+        return Ok(());
+    }
+    // Owners understand this kind as "no room here" and use another host.
+    Err(std::io::Error::new(
+        std::io::ErrorKind::QuotaExceeded,
+        "Hosting folder is missing or empty; is its drive connected?",
+    )
+    .into())
+}
 pub(super) fn object_path(root: &Path, id: PlacementId) -> PathBuf {
     let name = id.to_string();
     root.join(&name[..2]).join(format!("{name}.hosted"))
