@@ -795,13 +795,13 @@ pub(crate) fn reconcile_verified_file_health_with_db(
                     .ok()
                     .flatten()
                     .and_then(|state| state.evidence.map(|e| usize::from(e.count())));
-                // Opportunistic diversity rebalance on a healthy 14/14 DegradedAlpha stripe
+                // Opportunistic diversity rebalance on a healthy 14/14 small-swarm stripe
                 // must never clamp `present` down to 13/14 Degraded.
-                let is_healthy_alpha_rebalance = backup.policy
-                    == crate::metadata::BackupPolicy::DegradedAlpha
+                let is_healthy_rebalance = backup.policy
+                    != crate::metadata::BackupPolicy::IndependentHosts
                     && present >= crate::config::TOTAL_SHARDS
                     && evidence_count.is_none_or(|c| c >= crate::config::TOTAL_SHARDS);
-                if !is_healthy_alpha_rebalance {
+                if !is_healthy_rebalance {
                     any_failed = true;
                     let max_degraded = evidence_count
                         .filter(|&count| count < crate::config::TOTAL_SHARDS)

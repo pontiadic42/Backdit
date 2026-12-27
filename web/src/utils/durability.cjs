@@ -51,11 +51,18 @@ function classifyFileDurability(durability, nowMs = Date.now(), fallbackHealthSt
     const piecesIntact = typeof durability?.min_reachable_shards === 'number' && durability.min_reachable_shards >= 14;
     const isDegradedPrivate = piecesIntact && durability?.policy === 'degraded_private';
     const isDegradedAlpha = piecesIntact && durability?.policy === 'degraded_alpha';
-    const label = isDegradedPrivate
-      ? 'Private'
-      : isDegradedAlpha
-        ? 'Alpha Mesh'
-        : 'Degraded';
+    // One of two hosts always holds at least 7 of the 14 pieces, leaving fewer than the 8 needed.
+    const oneLossIsFatal =
+      piecesIntact &&
+      typeof durability?.min_independent_hosts === 'number' &&
+      durability.min_independent_hosts < 3;
+    const label = oneLossIsFatal
+      ? 'Too Few Hosts'
+      : isDegradedPrivate
+        ? 'Private'
+        : isDegradedAlpha
+          ? 'Alpha Mesh'
+          : 'Degraded';
     const fallbackTip = isDegradedPrivate
       ? 'All 14/14 pieces verified across your private hosts (fewer than 14 distinct hosts configured).'
       : isDegradedAlpha
