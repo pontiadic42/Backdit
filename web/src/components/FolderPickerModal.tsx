@@ -36,6 +36,8 @@ export function FolderPickerModal({
   const [selectedIsFile, setSelectedIsFile] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const loadSeqRef = useRef(0);
+  // Set when a path was typed while a folder was still loading: keep what was typed.
+  const pathTypedRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -44,12 +46,16 @@ export function FolderPickerModal({
     setLoading(true);
     setError(null);
     setSelectedIsFile(false);
+    pathTypedRef.current = false;
+    const showPath = (path: string) => {
+      if (!pathTypedRef.current) setManualPath(path);
+    };
     const trimmed = target?.trim() || undefined;
     try {
       const res = await api.listFs(trimmed, includeFiles);
       if (seq !== loadSeqRef.current) return;
       setListing(res);
-      setManualPath(res.current_path ?? '');
+      showPath(res.current_path ?? '');
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
       const normalized = normalizeApiError(err);
@@ -68,10 +74,10 @@ export function FolderPickerModal({
               )
             : undefined;
           if (matchedFile) {
-            setManualPath(matchedFile.path);
+            showPath(matchedFile.path);
             setSelectedIsFile(true);
           } else {
-            setManualPath(res.current_path ?? '');
+            showPath(res.current_path ?? '');
           }
           return;
         } catch (fallbackErr) {
@@ -136,7 +142,10 @@ export function FolderPickerModal({
             type="text"
             aria-label="Path"
             value={manualPath}
-            onChange={(e) => setManualPath(e.target.value)}
+            onChange={(e) => {
+              pathTypedRef.current = true;
+              setManualPath(e.target.value);
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter') void loadPath(manualPath.trim() || undefined);
             }}
@@ -242,7 +251,7 @@ export function FolderPickerModal({
                 onClose();
               }
             }}
-            disabled={!manualPath.trim() && !listing?.current_path}
+            disabled={loading || (!manualPath.trim() && !listing?.current_path)}
             className="btn btn-primary text-xs"
           >
             {confirmLabel ?? (selectedIsFile ? 'Select File' : 'Select Folder')}
