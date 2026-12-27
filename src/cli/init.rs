@@ -1,12 +1,14 @@
 //! Init wizard for first-time setup.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use inquire::{Confirm, CustomType, Text};
 
 use backdit::config::BackditConfig;
 use backdit::identity::generate_mnemonic;
 use backdit::paths;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 /// Shared init entry point.
@@ -45,27 +47,51 @@ This acknowledges that the generated recovery words are the ONLY way to recover 
     let resolved_quota = quota_gb.unwrap_or(if is_bootstrap_env { 0 } else { 10 });
     let resolved_port = port.unwrap_or(9010);
 
+    // Recovery words go to a well-known file in the config dir. This is specifically for
+    // headless/container setups where there is no GUI wizard. They are on disk before the
+    // account exists, so no failure can leave an account whose words nobody knows.
+    let config_dir = BackditConfig::try_default_config_dir()?;
+    std::fs::create_dir_all(&config_dir)?;
+    let words_path = config_dir.join("recovery_words.txt");
+    let new_words_path = config_dir.join(format!("recovery_words.new-{}.txt", Uuid::new_v4()));
+    let mnemonic = generate_mnemonic()?;
+    let words_line = Zeroizing::new(mnemonic.words().collect::<Vec<_>>().join(" "));
+    backdit::common::fs::atomic_write(&new_words_path, words_line.as_bytes(), Some(0o600))?;
+
     // Use the shared domain logic so init stays consistent across CLI/API/GUI.
-    // `initialize_node` natively allows `quota_gb == 0` under `BACKDIT_NODE_PROFILE=bootstrap`.
+    // `initialize_node_with_mnemonic` natively allows `quota_gb == 0` under `BACKDIT_NODE_PROFILE=bootstrap`.
     let rt = tokio::runtime::Runtime::new()?;
-    let result = rt.block_on(async {
-        backdit::init::initialize_node(backdit::init::InitParams {
+    let result = rt.block_on(backdit::init::initialize_node_with_mnemonic(
+        backdit::init::InitParams {
             data_dir: resolved_data_dir.clone(),
             chunks_dir: resolved_chunks_dir.clone(),
             quota_gb: resolved_quota,
             port: resolved_port,
             bootnodes: Vec::new(),
-        })
-        .await
+        },
+        &mnemonic,
+    ));
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            // No account was created, so these words are worth nothing.
+            let _ = std::fs::remove_file(&new_words_path);
+            return Err(error.into());
+        }
+    };
+    let kept = keep_recovery_words(&new_words_path, &words_path).with_context(|| {
+        format!(
+            "Backdit is initialized, but its recovery words could not be moved to {}. They are in {}",
+            words_path.display(),
+            new_words_path.display()
+        )
     })?;
-
-    // Persist recovery words to a well-known location in the config dir.
-    // This is specifically for headless/container setups where there is no GUI wizard.
-    let config_dir = BackditConfig::try_default_config_dir()?;
-    std::fs::create_dir_all(&config_dir)?;
-    let words_path = config_dir.join("recovery_words.txt");
-    let words_line = Zeroizing::new(result.mnemonic.join(" "));
-    backdit::common::fs::atomic_write(&words_path, words_line.as_bytes(), Some(0o600))?;
+    if let Some(old) = kept {
+        tracing::warn!(
+            "Recovery words of an earlier account were found and kept in {}. Backups of that account can only be restored with those words.",
+            old.display()
+        );
+    }
 
     tracing::info!("✅ Backdit initialized successfully (non-interactive)");
     tracing::info!(peer_id = %result.peer_id, "Peer ID");
@@ -83,6 +109,19 @@ This acknowledges that the generated recovery words are the ONLY way to recover 
     }
 
     Ok(())
+}
+
+/// Move new recovery words to their final place. Words that are already there belong to another
+/// account and may be the only copy, so they are renamed instead of replaced.
+fn keep_recovery_words(new: &Path, target: &Path) -> std::io::Result<Option<PathBuf>> {
+    let mut kept = None;
+    if std::fs::symlink_metadata(target).is_ok() {
+        let old = target.with_file_name(format!("recovery_words.old-{}.txt", Uuid::new_v4()));
+        std::fs::rename(target, &old)?;
+        kept = Some(old);
+    }
+    std::fs::rename(new, target)?;
+    Ok(kept)
 }
 
 /// Run the interactive initialization wizard.
@@ -303,6 +342,22 @@ mod tests {
         fn make_writer(&'a self) -> Self::Writer {
             BufferGuard(self.0.clone())
         }
+    }
+
+    #[test]
+    fn recovery_words_of_an_earlier_account_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("recovery_words.txt");
+        let new = dir.path().join("new.txt");
+
+        std::fs::write(&new, "first").unwrap();
+        assert_eq!(keep_recovery_words(&new, &target).unwrap(), None);
+        std::fs::write(&new, "second").unwrap();
+        let old = keep_recovery_words(&new, &target).unwrap().unwrap();
+
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "second");
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "first");
+        assert!(!new.exists());
     }
 
     #[test]
