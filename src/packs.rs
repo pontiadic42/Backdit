@@ -132,6 +132,11 @@ impl PackIndex {
     }
 }
 impl PackRecord {
+    /// Whether the pack holds files that a recovery needs. Unfinished uploads and deleted
+    /// packs stay in the local database, but have nothing to restore.
+    pub fn is_recoverable(&self) -> bool {
+        matches!(self.state, PackState::Committed | PackState::DeletePending)
+    }
     pub fn validate(&self) -> Result<(), MetadataError> {
         let ids: std::collections::HashSet<_> = self.member_ids.iter().copied().collect();
         let live: std::collections::HashSet<_> = self.live_members.iter().copied().collect();
