@@ -167,14 +167,10 @@ impl Controller {
             .unwrap_or_else(|| PathBuf::from("."));
         tokio::fs::create_dir_all(&parent).await.ok();
 
-        let tmp_path = parent.join(format!(
-            "{}.partial.{}",
-            output_path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy(),
-            Uuid::new_v4()
-        ));
+        let tmp_path = crate::common::fs::sibling_with_suffix(
+            output_path,
+            &format!(".partial.{}", Uuid::new_v4()),
+        );
 
         // Open temp output file (create_new to avoid clobbering an existing partial;
         // owner-only 0o600 on Unix so decrypted plaintext is never world-readable).
