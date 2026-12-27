@@ -519,8 +519,8 @@ impl DaemonClient {
         mut on_progress: impl FnMut(f64),
     ) -> Result<TransferOutcome, DaemonClientError> {
         let abs = std::path::absolute(output)?;
-        let (dir, name) = match (abs.parent(), abs.file_name()) {
-            (Some(d), Some(n)) => (d.to_path_buf(), n.to_string_lossy().into_owned()),
+        let dir = match (abs.parent(), abs.file_name()) {
+            (Some(d), Some(_)) => d.to_path_buf(),
             _ => {
                 return Err(DaemonClientError::Protocol(format!(
                     "output path {} has no file name",
@@ -643,7 +643,10 @@ impl DaemonClient {
 
         // Write into a sibling temp file owned by the invoking user (normal process umask),
         // then atomically rename into `abs`.
-        let temp_path = dir.join(format!(".{name}.partial.{}", Uuid::new_v4()));
+        let temp_path = dir.join(format!(
+            ".{}",
+            crate::common::fs::sibling_temp_name(&abs, "partial")
+        ));
         struct PartialCleanup(Option<PathBuf>);
         impl Drop for PartialCleanup {
             fn drop(&mut self) {
