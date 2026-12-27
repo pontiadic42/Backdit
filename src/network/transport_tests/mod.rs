@@ -15,6 +15,7 @@ mod transport_recovery_journal;
 mod transport_recovery_packs;
 mod transport_relay_nat;
 mod transport_sentinel_repair;
+mod transport_slow_link;
 use super::*;
 use crate::{
     config::{BackditConfig, NetworkMode},

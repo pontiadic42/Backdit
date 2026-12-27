@@ -35,9 +35,9 @@ impl Controller {
             .map_err(|_| ControllerError::Internal("Invalid retrieval candidates".into()))?;
         let mut requests = FuturesUnordered::new();
         let mut aborts = HashMap::new();
-        // One notification per bounded candidate, emitted only while this loop
+        // Three notifications per bounded candidate, emitted only while this loop
         // polls its at-most-eight request futures. Drain before polling more.
-        let (started_tx, mut started_rx) = tokio::sync::mpsc::channel(started_capacity);
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::channel(started_capacity * 3);
         let mut pieces = Vec::with_capacity(needed);
         let mut local_pressure = false;
         let cancel = self.workers.cancellation_token();
@@ -93,7 +93,11 @@ impl Controller {
                 biased;
                 _ = cancel.cancelled() => return Err(NetworkError::ChannelClosed.into()),
                 started = started_rx.recv() => {
-                    if let Some((token, at)) = started { planner.admitted(token, at); }
+                    match started {
+                        Some((token, Some(at))) => planner.admitted(token, at),
+                        Some((token, None)) => planner.waiting(token),
+                        None => {}
+                    }
                     continue;
                 }
                 next = requests.next() => next,
