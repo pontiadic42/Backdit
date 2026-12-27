@@ -261,6 +261,9 @@ impl Controller {
             content_hash: pack.as_ref().map(|p| p.source_hash),
         };
         let _driver = self.upload_driver(transfer.id)?;
+        if target_file_id.is_some() {
+            self.discard_stale_overwrite(file_id).await?;
+        }
         let intent = backup.clone();
         let progress = transfer.clone();
         let fp = fingerprint.clone();
@@ -270,6 +273,49 @@ impl Controller {
         })
         .await?;
         self.drive_upload(&path, &backup, &mut transfer, persist_local_source)
+            .await
+    }
+
+    /// Clear an unfinished overwrite of `file` so a new one can start. The last completed
+    /// version is untouched, and an overwrite that is still running is left alone.
+    async fn discard_stale_overwrite(&self, file: Uuid) -> Result<(), ControllerError> {
+        let (pending, transfer) = self
+            .metadata_work(move |db| {
+                let Some(pending) = db.get_pending_backup_intent(file)? else {
+                    return Ok((None, None));
+                };
+                let transfer = db.list_all_transfers()?.into_iter().find(|t| {
+                    t.direction == TransferDirection::Upload
+                        && t.file_id == Some(file)
+                        && t.nonce == Some(pending.nonce)
+                });
+                Ok((Some(pending), transfer))
+            })
+            .await?;
+        let Some(pending) = pending else {
+            return Ok(());
+        };
+        // Dismissing a failed transfer removes its row but not the staged intent.
+        let _driver = match &transfer {
+            Some(transfer) => Some(self.upload_driver(transfer.id)?),
+            None => None,
+        };
+        self.discard_pending_overwrite(&pending).await?;
+        if let Some(transfer) = transfer {
+            self.metadata_work(move |db| db.delete_transfer(&transfer.id))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn discard_pending_overwrite(
+        &self,
+        pending: &BackupIntent,
+    ) -> Result<(), ControllerError> {
+        self.retire_backup_intent_placements(pending, false).await?;
+        let (file, version) = (pending.file_id, pending.file_version_id);
+        let chunks = pending.profile.stripe_count(pending.source_size)?;
+        self.metadata_work(move |db| db.clear_pending_backup_intent(file, version, chunks))
             .await
     }
 
@@ -461,14 +507,7 @@ impl Controller {
             if let Some(pending) = pending_overwrite {
                 // Cancelling an in-progress or failed overwrite must only clean up the staged V2
                 // shards and leave the committed V1 manifest, intent, and placements intact.
-                self.retire_backup_intent_placements(&pending, false)
-                    .await?;
-                let version = pending.file_version_id;
-                let chunks = latest.total_chunks;
-                self.metadata_work(move |db| {
-                    db.clear_pending_backup_intent(file_id, version, chunks)
-                })
-                .await?;
+                self.discard_pending_overwrite(&pending).await?;
             } else if latest.status != TransferStatus::Failed {
                 let has_intent = self
                     .metadata_work(move |db| Ok(db.get_backup_intent(file_id)?.is_some()))
