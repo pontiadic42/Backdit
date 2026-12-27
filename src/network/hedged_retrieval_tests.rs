@@ -265,3 +265,56 @@ async fn production_restore_after_restart_requires_eight_live_hosts_despite_four
     .await
     .unwrap();
 }
+
+/// Delays every read reply from `host`, not only the first one.
+fn delay_every_read(host: Arc<HostService>, delay: Duration) {
+    let next = host.clone();
+    host.test_before_read_reply(move || {
+        delay_every_read(next, delay);
+        std::thread::sleep(delay);
+        Ok(())
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_restore_finishes_when_every_host_is_slower_than_the_stall_minimum() {
+    tokio::time::timeout(Duration::from_secs(300), async {
+        let mut hosts = Vec::new();
+        for entropy in 216..230 {
+            hosts.push(Disk::new(entropy).launch(false).await);
+        }
+        let owner = Disk::new(230).launch(false).await;
+        for host in &hosts {
+            owner_pool(&owner, host)
+                .await
+                .discover(host.peer())
+                .await
+                .unwrap();
+        }
+        let controller = file_controller(&owner).await;
+        let bytes = b"SLOW_BUT_HEALTHY_HOSTS_STILL_RESTORE_".repeat(83);
+        let input = owner.disk.temp.path().join("slow-source.bin");
+        tokio::fs::write(&input, &bytes).await.unwrap();
+        let file = controller.upload_file(input).await.unwrap();
+        assert!(controller.shard_store.list_all().await.unwrap().is_empty());
+
+        // Every host answers correctly, one second after the 3 s stall minimum.
+        for host in &hosts {
+            delay_every_read(host.host.clone(), Duration::from_secs(4));
+        }
+        let output = owner.disk.temp.path().join("slow-restored.bin");
+        controller
+            .download_file(file, output.clone())
+            .await
+            .expect("slow but healthy hosts must still complete a restore");
+        assert_eq!(tokio::fs::read(output).await.unwrap(), bytes);
+
+        drop(controller);
+        owner.stop().await;
+        for host in hosts {
+            host.stop().await;
+        }
+    })
+    .await
+    .unwrap();
+}
