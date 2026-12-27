@@ -437,6 +437,105 @@ async fn local_source_repair_avoids_wan_fetch_and_falls_back_when_modified() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repair_reuses_hosts_when_every_host_already_holds_a_piece() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let mut hosts = Vec::new();
+        for entropy in 40..54 {
+            hosts.push(Disk::new(entropy).launch(false).await);
+        }
+        let owner = Disk::new(54).launch(false).await;
+        for host in &hosts {
+            owner_pool(&owner, host)
+                .await
+                .discover(host.peer())
+                .await
+                .unwrap();
+        }
+        let controller = file_controller(&owner).await;
+        let input = owner.disk.temp.path().join("fourteen-hosts.bin");
+        let bytes = b"FOURTEEN_HOSTS_REPAIR_".repeat(256);
+        tokio::fs::write(&input, &bytes).await.unwrap();
+        let file = controller.upload_file(input).await.unwrap();
+        let backup = owner.db.get_backup_intent(file).unwrap().unwrap();
+        assert_eq!(
+            backup.policy,
+            crate::metadata::BackupPolicy::IndependentHosts
+        );
+        let committed = || -> Vec<_> {
+            owner
+                .db
+                .placements_for_chunk(file, backup.file_version_id, 0)
+                .unwrap()
+                .into_iter()
+                .filter(|(journal, row)| {
+                    journal.state == crate::metadata::JournalState::Committed
+                        && row.state == crate::metadata::PlacementState::Committed
+                })
+                .map(|(_, row)| row)
+                .collect()
+        };
+        let lost = committed().remove(0);
+        let lost_account = lost.host.as_ref().unwrap().account_id;
+        hosts
+            .iter()
+            .find(|host| host.disk.identity.account().account_id() == lost_account)
+            .unwrap()
+            .objects
+            .delete_for_owner(lost.id, lost.owner_account_id)
+            .await
+            .unwrap();
+        let key = crate::metadata::repair_policy::RepairKey {
+            file,
+            version: backup.file_version_id,
+            stripe: 0,
+        };
+
+        // Whoever insists on 14 different hosts keeps them.
+        let allow_sharing = |allow: bool| {
+            owner
+                .disk
+                .config
+                .update(|config| {
+                    config.network.allow_degraded_open_mesh = allow;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        allow_sharing(false);
+        assert!(matches!(
+            controller.repair_stripe(key).await,
+            Err(crate::controller::ControllerError::InsufficientPeers { .. })
+        ));
+
+        allow_sharing(true);
+        assert_eq!(
+            controller.repair_stripe(key).await.unwrap(),
+            crate::controller::repair::RepairOutcome::Repaired(1)
+        );
+        let rows = committed();
+        assert_eq!(rows.len(), 14);
+        assert!(
+            rows.iter()
+                .all(|row| row.host.as_ref().unwrap().account_id != lost_account),
+            "the host that lost the piece must not get it back"
+        );
+        assert_eq!(
+            owner.db.get_backup_intent(file).unwrap().unwrap().policy,
+            crate::metadata::BackupPolicy::DegradedAlpha,
+            "the rebalance may spread the pieces again once there are more hosts"
+        );
+
+        drop(controller);
+        owner.stop().await;
+        for host in hosts {
+            host.stop().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn audit_file_and_healthy_repair_clear_stale_pressure_and_worker_keeps_manual_false() {
     tokio::time::timeout(Duration::from_secs(180), async {
         let mut hosts = Vec::new();
