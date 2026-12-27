@@ -22,6 +22,7 @@ mod backup_ops;
 mod bandwidth_ops;
 pub mod bilateral;
 mod capsule_ops;
+pub(crate) mod clock_ops;
 mod db;
 pub mod envelope;
 mod file_ops;
