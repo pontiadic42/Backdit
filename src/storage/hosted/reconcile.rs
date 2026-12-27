@@ -4,6 +4,18 @@ pub(super) fn usage(
     inner: &Inner,
     inventory: &Inventory,
 ) -> Result<HostedUsage, HostedStorageError> {
+    if inner.lock.is_none() {
+        // Hosting is paused: nothing is offered, and there is no folder to measure.
+        return Ok(HostedUsage {
+            committed_bytes: 0,
+            object_count: 0,
+            offered_bytes: 0,
+            reserve_bytes: 0,
+            usable_bytes: 0,
+            available_bytes: 0,
+            physical_available_bytes: 0,
+        });
+    }
     let active_cfg = inner.config.active();
     let profile = active_cfg.network.profile;
     let storage_cfg = &active_cfg.storage;
@@ -77,9 +89,11 @@ pub(super) fn check_admission(
     Ok(())
 }
 /// `claim_root` writes this marker once; it disappears together with the drive.
-pub(super) fn root_is_attached(root: &Path, lock: &File) -> bool {
+pub(super) fn root_is_attached(root: &Path, lock: &Option<File>) -> bool {
     fs::read(root.join("store.kind")).is_ok_and(|kind| kind == STORE_KIND)
-        && is_opened_store(root, lock)
+        && lock
+            .as_ref()
+            .is_some_and(|lock| is_opened_store(root, lock))
 }
 /// False when a drive was mounted over the folder that this store opened. Its pieces can be read,
 /// but the inventory does not know them, so nothing may be added before a restart.
@@ -98,7 +112,7 @@ fn is_opened_store(_root: &Path, _lock: &File) -> bool {
 }
 /// Refuse to create folders in an empty mount point, which would fill the system disk with
 /// pieces that become unreachable as soon as the hosting drive is mounted again.
-pub(super) fn require_attached(root: &Path, lock: &File) -> Result<(), HostedStorageError> {
+pub(super) fn require_attached(root: &Path, lock: &Option<File>) -> Result<(), HostedStorageError> {
     if root_is_attached(root, lock) {
         return Ok(());
     }
@@ -157,6 +171,19 @@ pub(super) fn parse_object(
     }
     Ok(object)
 }
+fn warn_foreign(path: &Path) {
+    tracing::warn!(path = %path.display(), "Ignoring a file that Backdit did not create in the hosting folder");
+}
+/// Placement and suffix of a file this store wrote: `<id>.hosted` or `<id>.tmp.<uuid>`.
+fn parse_object_name<'a>(name: &'a str, prefix: &str) -> Option<(PlacementId, &'a str)> {
+    let (id_hex, suffix) = name.split_once('.')?;
+    let id = PlacementId::from_bytes(hex::decode(id_hex).ok()?.try_into().ok()?);
+    let known = suffix == "hosted"
+        || suffix
+            .strip_prefix("tmp.")
+            .is_some_and(|nonce| uuid::Uuid::parse_str(nonce).is_ok());
+    (known && id.to_string() == id_hex && id_hex.starts_with(prefix)).then_some((id, suffix))
+}
 pub(super) fn reconcile(
     root: &Path,
     codec: &crate::storage::outer::DiskCodec,
@@ -172,45 +199,30 @@ pub(super) fn reconcile(
         {
             continue;
         }
-        if !bucket.file_type()?.is_dir() {
-            return Err(HostedStorageError::InvalidObject("unexpected store entry"));
-        }
         let prefix = bucket.file_name().to_string_lossy().into_owned();
-        if prefix.len() != 2
+        // Desktop systems drop their own files (.DS_Store, Thumbs.db, desktop.ini) into any
+        // folder. They are never read or removed, and must not keep the node from starting.
+        if !bucket.file_type()?.is_dir()
+            || prefix.len() != 2
             || !prefix
                 .bytes()
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
         {
-            return Err(HostedStorageError::InvalidObject("invalid bucket"));
+            warn_foreign(&bucket.path());
+            continue;
         }
         for entry in fs::read_dir(bucket.path())? {
             let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                return Err(HostedStorageError::InvalidObject("invalid bucket entry"));
-            }
             let name = entry.file_name().to_string_lossy().into_owned();
-            let (id_hex, suffix) = name
-                .split_once('.')
-                .ok_or(HostedStorageError::InvalidObject("invalid object name"))?;
-            let raw = hex::decode(id_hex)
-                .map_err(|_| HostedStorageError::InvalidObject("invalid placement name"))?;
-            let id = PlacementId::from_bytes(
-                raw.try_into()
-                    .map_err(|_| HostedStorageError::InvalidObject("invalid placement size"))?,
-            );
-            if id.to_string() != id_hex || id_hex[..2] != prefix {
-                return Err(HostedStorageError::InvalidObject(
-                    "invalid placement bucket",
-                ));
-            }
-            if let Some(nonce) = suffix.strip_prefix("tmp.") {
-                uuid::Uuid::parse_str(nonce)
-                    .map_err(|_| HostedStorageError::InvalidObject("invalid temp name"))?;
+            let Some((id, suffix)) = parse_object_name(&name, &prefix)
+                .filter(|_| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            else {
+                warn_foreign(&entry.path());
+                continue;
+            };
+            if suffix != "hosted" {
                 fs::remove_file(entry.path())?;
                 continue;
-            }
-            if suffix != "hosted" {
-                return Err(HostedStorageError::InvalidObject("unknown object suffix"));
             }
             match read_object(&entry.path(), id, codec) {
                 Ok(Some(object)) => {
@@ -223,15 +235,15 @@ pub(super) fn reconcile(
                 Ok(None) => {
                     return Err(HostedStorageError::InvalidObject("object disappeared"));
                 }
-                Err(HostedStorageError::InvalidObject(reason)) => {
-                    // Never brick host startup on a single bit-rotted .hosted shard:
+                Err(error @ (HostedStorageError::InvalidObject(_) | HostedStorageError::Io(_))) => {
+                    // Never brick host startup on a single bit-rotted or unreadable .hosted shard:
                     // keep its physical size accounted in inventory so the node boots,
                     // Audit/Get return RemoteError::InvalidRequest, and the owner's
                     // repair + Delete RPC cleans it up.
                     let physical_len = entry.metadata()?.len();
                     tracing::warn!(
                         placement = %id,
-                        reason,
+                        %error,
                         bytes = physical_len,
                         "Corrupted .hosted object detected during startup reconciliation; skipping so node can boot"
                     );

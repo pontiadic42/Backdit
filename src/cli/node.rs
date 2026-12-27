@@ -712,6 +712,38 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    async fn exchange(
+        port: u16,
+        token: &ApiToken,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> serde_json::Value {
+        let mut stream = tokio::time::timeout(Duration::from_secs(45), async {
+            loop {
+                if let Ok(stream) =
+                    tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await
+                {
+                    break stream;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        stream.write_all(format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", token.as_str(), body.len()).as_bytes()).await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            stream.read_to_string(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
     #[tokio::test]
     async fn real_node_shutdown_cancels_delays_releases_ports_and_reopens_metadata() {
         let temp = tempfile::tempdir().unwrap();
@@ -794,37 +826,6 @@ mod tests {
             false,
             None,
         ));
-        async fn exchange(
-            port: u16,
-            token: &ApiToken,
-            method: &str,
-            path: &str,
-            body: &str,
-        ) -> serde_json::Value {
-            let mut stream = tokio::time::timeout(Duration::from_secs(45), async {
-                loop {
-                    if let Ok(stream) =
-                        tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await
-                    {
-                        break stream;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .unwrap();
-            stream.write_all(format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", token.as_str(), body.len()).as_bytes()).await.unwrap();
-            let mut response = String::new();
-            tokio::time::timeout(
-                Duration::from_secs(15),
-                stream.read_to_string(&mut response),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
-        }
         exchange(api_port, &token, "GET", "/api/v1/status", "").await;
         exchange(
             api_port,
@@ -922,6 +923,60 @@ mod tests {
         reopened_workers
             .drain(Duration::from_secs(10))
             .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn node_starts_with_hosting_paused_when_the_hosting_folder_is_unreachable() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        // A folder below a regular file can never be created, like one on a missing drive.
+        let missing_drive = temp.path().join("missing-drive");
+        std::fs::write(&missing_drive, []).unwrap();
+        let free_port = || {
+            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            socket.local_addr().unwrap().port()
+        };
+        let api_port = free_port();
+        let mut config = BackditConfig::default();
+        config.network.port = free_port();
+        config.network.pow_difficulty = 8;
+        config.network.bootnodes.clear();
+        config.network.allow_local_peers = Some(true);
+        config.network.enable_upnp = Some(false);
+        config.storage.data_dir = data.clone();
+        config.storage.chunks_dir = missing_drive.join("chunks");
+        let config_path = temp.path().join("config.toml");
+        config.save_to(&config_path).unwrap();
+        let words = backdit::identity::generate_mnemonic().unwrap();
+        let bundle = Arc::new(
+            IdentityBundle::from_mnemonic(&words, backdit::common::time::unix_timestamp().unwrap())
+                .unwrap(),
+        );
+        std::fs::write(
+            data.join("account.id"),
+            bundle.account().account_id().to_string(),
+        )
+        .unwrap();
+        let token = ApiToken::load_or_create_at(&temp.path().join("api_token")).unwrap();
+        let owner = Arc::new(RuntimeConfig::new(config, &config_path).unwrap());
+        let node = tokio::spawn(run_owned_node_with_tray(
+            owner,
+            bundle,
+            CancellationToken::new(),
+            api_port,
+            true,
+            false,
+            None,
+        ));
+        let status = exchange(api_port, &token, "GET", "/api/v1/status", "").await;
+        assert_eq!(status["storage_usable_bytes"].as_u64(), Some(0));
+        exchange(api_port, &token, "POST", "/api/v1/shutdown", "{}").await;
+        tokio::time::timeout(Duration::from_secs(15), node)
+            .await
+            .unwrap()
+            .unwrap()
             .unwrap();
     }
 

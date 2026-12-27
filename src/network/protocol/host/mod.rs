@@ -385,7 +385,7 @@ impl HostService {
 
     pub(super) async fn live_pool_open(&self) -> bool {
         let full_cfg = self.objects.config().active();
-        if full_cfg.storage.is_zero_storage(full_cfg.network.profile) {
+        if self.is_zero_storage() || self.objects.is_offline() {
             return false;
         }
         let db = self.metadata.clone();

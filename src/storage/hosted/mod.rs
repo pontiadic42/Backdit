@@ -104,13 +104,19 @@ pub(super) struct Inner {
     pub(super) codec: super::outer::DiskCodec,
     drive: verify::DriveHealth,
     // Exclusive root owner covers separate processes and independently opened stores.
-    pub(super) _lock: File,
+    // `None` only for an offline store, whose folder could not be opened.
+    pub(super) lock: Option<File>,
     #[cfg(test)]
     pub(super) before_publish: Mutex<Option<Box<dyn FnOnce(&Path) -> std::io::Result<()> + Send>>>,
     #[cfg(test)]
     pub(super) offered_bytes_override: Mutex<Option<u64>>,
     #[cfg(test)]
     pub(super) physical_available_override: Mutex<Option<u64>>,
+}
+/// A missing or failing folder, as opposed to one that is locked or holds something else.
+fn is_unreachable(error: &std::io::Error) -> bool {
+    error.kind() != std::io::ErrorKind::InvalidData
+        && error.raw_os_error() != fs2::lock_contended_error().raw_os_error()
 }
 #[derive(Clone)]
 pub struct HostedObjectStore {
@@ -153,7 +159,7 @@ impl HostedObjectStore {
                     inventory: Mutex::new(inventory),
                     codec,
                     drive: verify::DriveHealth::default(),
-                    _lock: lock,
+                    lock: Some(lock),
                     #[cfg(test)]
                     before_publish: Mutex::new(None),
                     #[cfg(test)]
@@ -164,6 +170,64 @@ impl HostedObjectStore {
             })
             .await??;
         Ok(Self { inner, workers })
+    }
+    /// Open the store, or start with hosting paused when its folder cannot be reached, for
+    /// example because the hosting drive is unplugged. The rest of the node, including restores
+    /// of the owner's own backups, does not depend on that folder.
+    ///
+    /// A folder in use by another process, of the wrong type, or with a mismatched disk profile
+    /// is still refused.
+    pub async fn open_or_offline(
+        root: PathBuf,
+        config: Arc<RuntimeConfig>,
+        workers: WorkerSet,
+    ) -> Result<Self, HostedStorageError> {
+        match Self::open(root.clone(), config.clone(), workers.clone()).await {
+            Err(HostedStorageError::Io(error)) if is_unreachable(&error) => {
+                tracing::error!(
+                    %error,
+                    root = %root.display(),
+                    "Hosting folder is unavailable; starting with hosting paused. Reconnect its drive and restart Backdit"
+                );
+                Ok(Self::offline(root, config, workers))
+            }
+            result => result,
+        }
+    }
+    fn offline(root: PathBuf, config: Arc<RuntimeConfig>, workers: WorkerSet) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                root,
+                config,
+                inventory: Mutex::new(Inventory::default()),
+                codec: super::outer::DiskCodec::OwnerSealed,
+                drive: verify::DriveHealth::default(),
+                lock: None,
+                #[cfg(test)]
+                before_publish: Mutex::new(None),
+                #[cfg(test)]
+                offered_bytes_override: Mutex::new(None),
+                #[cfg(test)]
+                physical_available_override: Mutex::new(None),
+            }),
+            workers,
+        }
+    }
+    /// True when hosting is paused because the folder could not be opened at startup.
+    pub fn is_offline(&self) -> bool {
+        self.inner.lock.is_none()
+    }
+    /// An offline store fails every object operation, so that nothing reports its pieces as
+    /// missing or deleted.
+    fn online(&self) -> Result<Arc<Inner>, HostedStorageError> {
+        if self.is_offline() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "Hosting is paused because its folder was unavailable at startup",
+            )
+            .into());
+        }
+        Ok(self.inner.clone())
     }
     #[cfg(test)]
     pub(crate) fn test_set_offered_bytes(&self, offered: Option<u64>) {
@@ -187,7 +251,7 @@ impl HostedObjectStore {
     pub(crate) async fn is_attached(&self) -> bool {
         let inner = self.inner.clone();
         self.workers
-            .spawn_blocking(move || root_is_attached(&inner.root, &inner._lock))
+            .spawn_blocking(move || root_is_attached(&inner.root, &inner.lock))
             .await
             .unwrap_or(true)
     }
@@ -228,7 +292,7 @@ impl HostedObjectStore {
     /// Persist an immutable sealed object. Retrying the same binding charges once.
     /// Already-running disk work stays tracked if the requesting future is dropped.
     pub async fn put(&self, object: SealedHostedObject) -> Result<(), HostedStorageError> {
-        let inner = self.inner.clone();
+        let inner = self.online()?;
         self.workers
             .spawn_blocking(move || {
                 object.validate()?;
@@ -253,7 +317,7 @@ impl HostedObjectStore {
                 let parent = path.parent().ok_or(HostedStorageError::InvalidObject(
                     "missing object parent directory",
                 ))?;
-                require_attached(&inner.root, &inner._lock)?;
+                require_attached(&inner.root, &inner.lock)?;
                 fs::create_dir_all(parent)?;
                 reject_symlink(parent)?;
                 let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
@@ -303,7 +367,7 @@ impl HostedObjectStore {
         &self,
         id: PlacementId,
     ) -> Result<Option<SealedHostedObject>, HostedStorageError> {
-        let inner = self.inner.clone();
+        let inner = self.online()?;
         self.workers
             .spawn_blocking(move || {
                 let _serial = inner.inventory.lock().unwrap_or_else(|e| e.into_inner());
@@ -314,7 +378,7 @@ impl HostedObjectStore {
     /// Retry/restart barrier: re-sync the committed file and publication directories
     /// before a coordinator promotes an interrupted preparation to a receipt.
     pub async fn confirm_durable(&self, id: PlacementId) -> Result<(), HostedStorageError> {
-        let inner = self.inner.clone();
+        let inner = self.online()?;
         self.workers
             .spawn_blocking(move || {
                 let _serial = inner.inventory.lock().unwrap_or_else(|e| e.into_inner());
@@ -340,7 +404,7 @@ impl HostedObjectStore {
     /// An interrupted delete may have removed the file without syncing its directory.
     /// Sync absence before marking the durable tombstone complete.
     pub async fn confirm_absent_durable(&self, id: PlacementId) -> Result<(), HostedStorageError> {
-        let inner = self.inner.clone();
+        let inner = self.online()?;
         self.workers
             .spawn_blocking(move || {
                 let _serial = inner.inventory.lock().unwrap_or_else(|e| e.into_inner());
@@ -370,7 +434,7 @@ impl HostedObjectStore {
         id: PlacementId,
         expected_owner: AccountId,
     ) -> Result<bool, HostedStorageError> {
-        let inner = self.inner.clone();
+        let inner = self.online()?;
         self.workers
             .spawn_blocking(move || {
                 let mut inventory = inner.inventory.lock().unwrap_or_else(|e| e.into_inner());
@@ -450,7 +514,7 @@ impl HostedObjectStore {
 
         let encoded = capsule.encode();
         let encoded_len = encoded.len() as u64;
-        let inner = self.inner.clone();
+        let inner = self.online()?;
         let owner = capsule.header.owner_account_id;
         let filename = capsule_filename(owner, &locator);
 
@@ -459,7 +523,7 @@ impl HostedObjectStore {
                 let mut inventory = inner.inventory.lock().unwrap_or_else(|e| e.into_inner());
                 let status = usage(&inner, &inventory)?;
 
-                require_attached(&inner.root, &inner._lock)?;
+                require_attached(&inner.root, &inner.lock)?;
                 let capsules_dir = inner.root.join("capsules");
                 fs::create_dir_all(&capsules_dir)?;
                 let path = capsules_dir.join(&filename);
@@ -512,7 +576,7 @@ impl HostedObjectStore {
         owner: AccountId,
         locator: &[u8; 32],
     ) -> Result<Option<RecoveryCapsuleHeader>, HostedStorageError> {
-        let inner = self.inner.clone();
+        let inner = self.online()?;
         let filename = capsule_filename(owner, locator);
         self.workers
             .spawn_blocking(move || {
@@ -536,7 +600,7 @@ impl HostedObjectStore {
         owner: AccountId,
         locator: &[u8; 32],
     ) -> Result<Option<RecoveryCapsule>, HostedStorageError> {
-        let inner = self.inner.clone();
+        let inner = self.online()?;
         let filename = capsule_filename(owner, locator);
         self.workers
             .spawn_blocking(move || {
@@ -554,7 +618,7 @@ impl HostedObjectStore {
 
     /// Lists distinct deterministic locator keys for all persisted Recovery Capsules on disk.
     pub async fn list_capsule_locators(&self) -> Result<Vec<[u8; 32]>, HostedStorageError> {
-        let inner = self.inner.clone();
+        let inner = self.online()?;
         self.workers
             .spawn_blocking(move || {
                 let inventory = inner.inventory.lock().unwrap_or_else(|e| e.into_inner());

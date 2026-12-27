@@ -878,3 +878,83 @@ async fn drive_that_overwrites_older_pieces_stops_accepting_new_ones() {
     }
     assert!(refused, "damage to older pieces was never noticed");
 }
+
+#[tokio::test]
+async fn files_from_other_programs_do_not_stop_the_store_from_opening() {
+    let (store, config, dir) = store().await;
+    let a = object(PlacementId::random());
+    store.put(a.clone()).await.unwrap();
+    let root = store.root().to_path_buf();
+    let bucket = object_path(&root, a.placement_id)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    drop(store);
+    let strays = [
+        root.join(".DS_Store"),
+        root.join("desktop.ini"),
+        bucket.join("Thumbs.db"),
+        bucket.join("notes"),
+        bucket.join(format!("{}.bak", a.placement_id)),
+    ];
+    for stray in &strays {
+        fs::write(stray, b"not ours").unwrap();
+    }
+    fs::create_dir(root.join("System Volume Information")).unwrap();
+    fs::create_dir(bucket.join("folder")).unwrap();
+
+    let reopened = HostedObjectStore::open(
+        dir.path().join("hosted"),
+        config,
+        WorkerSet::new(CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+    let usage = reopened.usage().await.unwrap();
+    assert_eq!(usage.object_count, 1);
+    assert_eq!(usage.committed_bytes, a.framed_size());
+    assert_eq!(reopened.get_sealed(a.placement_id).await.unwrap(), Some(a));
+    // They belong to someone else: left alone, never deleted.
+    assert!(strays.iter().all(|stray| stray.exists()));
+}
+
+#[tokio::test]
+async fn unreachable_folder_pauses_hosting_without_reporting_pieces_missing() {
+    let (store, config, dir) = store().await;
+    let missing_drive = dir.path().join("missing-drive");
+    fs::write(&missing_drive, []).unwrap();
+    let open = |root: PathBuf| {
+        HostedObjectStore::open_or_offline(
+            root,
+            config.clone(),
+            WorkerSet::new(CancellationToken::new()),
+        )
+    };
+    let offline = open(missing_drive.join("hosted")).await.unwrap();
+    assert!(offline.is_offline());
+    let usage = offline.usage().await.unwrap();
+    assert_eq!((usage.offered_bytes, usage.available_bytes), (0, 0));
+    let a = object(PlacementId::random());
+    assert!(matches!(
+        offline.put(a.clone()).await,
+        Err(HostedStorageError::Io(_))
+    ));
+    // An error, not "missing": partners must not count it as a lost piece, and garbage
+    // collection must not record an unfinished deletion as done.
+    assert!(offline.get_sealed(a.placement_id).await.is_err());
+    assert!(
+        offline
+            .confirm_absent_durable(a.placement_id)
+            .await
+            .is_err()
+    );
+    assert!(offline.get_capsule_header(a.owner, &[7; 32]).await.is_err());
+
+    // A folder held by another running node is a mistake to report, not a missing drive.
+    assert!(open(store.root().to_path_buf()).await.is_err());
+    // So is a folder that already holds something else.
+    let untyped = dir.path().join("documents");
+    fs::create_dir(&untyped).unwrap();
+    fs::write(untyped.join("letter.txt"), b"mine").unwrap();
+    assert!(open(untyped).await.is_err());
+}
