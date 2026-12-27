@@ -33,6 +33,62 @@ pub(super) const RECOVERY_DIRTY_GEN_KEY: &[u8] = b"rec:dirty_gen";
 pub(super) const RECOVERY_STATE_KEY: &[u8] = b"rec:state";
 pub(super) const RECOVERY_STATE_MAGIC: &[u8; 8] = b"BKDTRST1";
 
+/// Hashes of roots sent to hosts since the last confirmed publish (32 bytes each).
+const ATTEMPTED_ROOTS_KEY: &[u8] = b"rec:attempted_roots";
+const MAX_ATTEMPTED_ROOTS: usize = 256;
+/// Highest sequence the user agreed to replace by restoring an older index.
+const ACKNOWLEDGED_SEQUENCE_KEY: &[u8] = b"rec:acknowledged_seq";
+
+impl MetadataDb {
+    fn recovery_marker(&self, key: &[u8]) -> Result<Vec<u8>, MetadataError> {
+        let transaction = self.db.begin_read()?;
+        let table = transaction.open_table(TABLE_STORAGE_METRICS)?;
+        Ok(table
+            .get(key)?
+            .map(|value| value.value().to_vec())
+            .unwrap_or_default())
+    }
+
+    fn set_recovery_marker(&self, key: &[u8], value: &[u8]) -> Result<(), MetadataError> {
+        let mut transaction = self.begin_write_critical()?;
+        transaction.set_durability(Durability::Immediate)?;
+        transaction
+            .open_table(TABLE_STORAGE_METRICS)?
+            .insert(key, value)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Roots this installation sent to hosts without a confirmed publish since.
+    pub(crate) fn attempted_recovery_roots(&self) -> Result<Vec<[u8; 32]>, MetadataError> {
+        let raw = self.recovery_marker(ATTEMPTED_ROOTS_KEY)?;
+        Ok(raw.as_chunks::<32>().0.to_vec())
+    }
+
+    pub(crate) fn record_attempted_recovery_root(
+        &self,
+        hash: [u8; 32],
+    ) -> Result<(), MetadataError> {
+        let mut roots = self.attempted_recovery_roots()?;
+        roots.push(hash);
+        let excess = roots.len().saturating_sub(MAX_ATTEMPTED_ROOTS);
+        self.set_recovery_marker(ATTEMPTED_ROOTS_KEY, &roots[excess..].concat())
+    }
+
+    pub(crate) fn clear_attempted_recovery_roots(&self) -> Result<(), MetadataError> {
+        self.set_recovery_marker(ATTEMPTED_ROOTS_KEY, &[])
+    }
+
+    pub(crate) fn acknowledged_recovery_sequence(&self) -> Result<u64, MetadataError> {
+        let raw = self.recovery_marker(ACKNOWLEDGED_SEQUENCE_KEY)?;
+        Ok(crate::common::bytes::read_array::<8>(&raw, 0).map_or(0, u64::from_be_bytes))
+    }
+
+    pub(crate) fn acknowledge_recovery_sequence(&self, sequence: u64) -> Result<(), MetadataError> {
+        self.set_recovery_marker(ACKNOWLEDGED_SEQUENCE_KEY, &sequence.to_be_bytes())
+    }
+}
+
 /// Granular entity key tracked in `TABLE_STORAGE_METRICS` (`rec:dirty:*`) for Delta capsules.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DirtyRecoveryKey {

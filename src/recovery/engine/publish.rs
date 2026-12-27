@@ -361,6 +361,74 @@ async fn store_segment_erasure_coded_staged(
     Ok(record)
 }
 
+/// Refuses to publish over an index that this installation did not write and has not restored.
+///
+/// Hosts keep only the capsule with the highest sequence, and sequences follow the clock, so
+/// whichever computer publishes last would replace the other's list of files. Hosts that do not
+/// answer in time are skipped: this protects the index without making them a requirement.
+async fn refuse_to_replace_newer_index(
+    identity: &IdentityBundle,
+    metadata: &MetadataDb,
+    network: &NetworkHandle,
+    pool: &PlacementClientPool,
+    cursor: &ReplicaCandidateCursor,
+    known_sequence: u64,
+) -> Result<(), RecoveryError> {
+    let locator = compute_capsule_locator(identity.account());
+    let known_sequence = known_sequence.max(
+        run_db_blocking(|| metadata.acknowledged_recovery_sequence())
+            .map_err(RecoveryError::MetadataError)?,
+    );
+    let attempted = run_db_blocking(|| metadata.attempted_recovery_roots())
+        .map_err(RecoveryError::MetadataError)?;
+
+    let connected = async {
+        join_all(cursor.replica_clients.iter().map(|client| {
+            tokio::time::timeout(NEWER_INDEX_CHECK_TIMEOUT, client.capsule_header(locator))
+        }))
+        .await
+    };
+    // The hosts holding the index need not be among the ones we are connected to.
+    let asked: HashSet<PeerId> = cursor
+        .replica_clients
+        .iter()
+        .map(|client| client.endpoint().peer)
+        .collect();
+    let local_peer = identity.device_keypair().public().to_peer_id();
+    let advertised = async {
+        let providers =
+            tokio::time::timeout(NEWER_INDEX_CHECK_TIMEOUT, network.get_providers(locator)).await;
+        let providers = providers.ok().and_then(Result::ok).unwrap_or_default();
+        join_all(
+            providers
+                .into_iter()
+                .filter(|peer| *peer != local_peer && !asked.contains(peer))
+                .take(MAX_CAPSULE_REPLICAS)
+                .map(|peer| {
+                    tokio::time::timeout(NEWER_INDEX_CHECK_TIMEOUT, async move {
+                        pool.discover(peer).await?.capsule_header(locator).await
+                    })
+                }),
+        )
+        .await
+    };
+    let (connected, advertised) = tokio::join!(connected, advertised);
+
+    let newest = connected
+        .into_iter()
+        .chain(advertised)
+        .filter_map(|reply| reply.ok()?.ok()?)
+        .filter(|header| {
+            header.sequence > known_sequence && !attempted.contains(&header.canonical_hash())
+        })
+        .map(|header| header.sequence)
+        .max();
+    match newest {
+        Some(sequence) => Err(RecoveryError::NewerIndexElsewhere { sequence }),
+        None => Ok(()),
+    }
+}
+
 fn build_root_body(
     owner: AccountId,
     sequence: u64,
@@ -532,11 +600,14 @@ pub(super) async fn publish_recovery_capsule_internal(
     let _ = cleanup_pending_recovery_retirements_with_pool(metadata, pool, &mut local_state).await;
 
     let persisted_prev = run_db_blocking(|| metadata.last_published_capsule_seq()).unwrap_or(0);
-    let sequence = next_capsule_sequence(
-        prev_sequence
-            .max(persisted_prev)
-            .max(local_state.last_published_sequence),
-    );
+    let known_sequence = prev_sequence
+        .max(persisted_prev)
+        .max(local_state.last_published_sequence);
+    let sequence = next_capsule_sequence(known_sequence);
+    if !publish_cfg.replace_newer_index {
+        refuse_to_replace_newer_index(identity, metadata, network, pool, &cursor, known_sequence)
+            .await?;
+    }
     let now = current_time().map_err(|e| RecoveryError::InvalidBackup(e.to_string()))?;
 
     let mut clear_dirty_gen: Option<u64> = None;
@@ -741,6 +812,9 @@ pub(super) async fn publish_recovery_capsule_internal(
     let published_capsule_hash = root_capsule.header.canonical_hash();
     let locator = compute_capsule_locator(identity.account());
     let root_bytes: Arc<[u8]> = Arc::from(root_capsule.encode());
+    // A host may keep this root even if we never see its reply. Remember it as our own first.
+    run_db_blocking(|| metadata.record_attempted_recovery_root(published_capsule_hash))
+        .map_err(RecoveryError::MetadataError)?;
 
     async fn push_store_capsule(
         client: Arc<PlacementClient>,
@@ -808,6 +882,9 @@ pub(super) async fn publish_recovery_capsule_internal(
         metadata
             .commit_recovery_publish(&mut local_state, clear_dirty_gen)
             .map_err(RecoveryError::MetadataError)?;
+        if let Err(err) = metadata.clear_attempted_recovery_roots() {
+            debug!(?err, "Failed clearing attempted recovery roots");
+        }
         if let Err(err) = metadata.set_recovery_replicas(&confirmed_peers) {
             debug!(?err, "Failed persisting recovery replica list");
         }

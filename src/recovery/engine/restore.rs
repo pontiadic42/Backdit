@@ -281,6 +281,12 @@ pub async fn restore_clean_machine(
         );
     }
 
+    if winner_header.sequence < winning_key.0 {
+        // Only possible with `allow_stale`: the user chose this older index, so publishing may
+        // later replace the newer one that was seen.
+        run_db_blocking(|| metadata.acknowledge_recovery_sequence(winning_key.0))?;
+    }
+
     let pool = Arc::new(ephemeral_pool(identity, network));
     let host_dir = Arc::new(root_body.host_directory.clone());
     let total_segments = root_body.segments.len();

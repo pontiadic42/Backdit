@@ -59,3 +59,4 @@ fn server_update_max(target: &AtomicUsize, candidate: usize) {
 mod tests_compact;
 mod tests_publish;
 mod tests_restore;
+mod tests_two_computers;
