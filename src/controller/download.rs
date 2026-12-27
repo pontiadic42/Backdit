@@ -116,6 +116,10 @@ impl Controller {
             content_hash: None,
         };
         let _ = self.db.put_transfer(&transfer);
+        let _running = RunningDownload {
+            db: self.db.clone(),
+            id: transfer_id,
+        };
 
         // Create progress bar
         let pb = ProgressBar::new(num_chunks as u64);
@@ -467,5 +471,20 @@ impl Controller {
                 })
             })
             .await??)
+    }
+}
+
+/// Marks the download as failed when it is dropped before the download has ended, for example
+/// because the browser tab was closed or the disk is full.
+struct RunningDownload {
+    db: std::sync::Arc<crate::metadata::MetadataDb>,
+    id: Uuid,
+}
+
+impl Drop for RunningDownload {
+    fn drop(&mut self) {
+        if let Err(error) = self.db.fail_running_download(&self.id) {
+            warn!(%error, transfer_id = %self.id, "Could not mark the stopped download as failed");
+        }
     }
 }

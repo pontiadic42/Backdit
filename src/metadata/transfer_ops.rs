@@ -76,6 +76,34 @@ impl MetadataDb {
         Ok(transfers)
     }
 
+    /// Mark a download that is still shown as running as failed. Does nothing for a download that
+    /// already finished or failed, or whose entry was dismissed.
+    pub(crate) fn fail_running_download(&self, id: &Uuid) -> Result<(), MetadataError> {
+        let Some(mut progress) = self.get_transfer(id)? else {
+            return Ok(());
+        };
+        if progress.direction != TransferDirection::Download
+            || progress.status != TransferStatus::InProgress
+        {
+            return Ok(());
+        }
+        progress.status = TransferStatus::Failed;
+        progress.error = Some("The download stopped before it finished. Start it again.".into());
+        if let Ok(now) = crate::common::time::unix_timestamp() {
+            progress.updated_at = now;
+        }
+        self.put_transfer(&progress)
+    }
+
+    /// Downloads do not continue after a restart. Call once at startup, so that one that was cut
+    /// off is not shown as running for good.
+    pub fn fail_interrupted_downloads(&self) -> Result<(), MetadataError> {
+        for progress in self.list_all_transfers()? {
+            self.fail_running_download(&progress.id)?;
+        }
+        Ok(())
+    }
+
     /// Delete a transfer record (after completion or cleanup).
     pub fn delete_transfer(&self, id: &Uuid) -> Result<(), MetadataError> {
         let key = id.as_bytes();
