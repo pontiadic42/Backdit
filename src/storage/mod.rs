@@ -9,6 +9,7 @@ pub use hosted::{
 pub mod headroom;
 pub use headroom::*;
 pub mod owned;
+pub mod space_reserve;
 pub use owned::OwnedShardStore;
 
 /// Claim a fresh directory or verify its persisted type before any object access.
