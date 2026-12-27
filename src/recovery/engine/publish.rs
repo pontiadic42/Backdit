@@ -1,9 +1,13 @@
 use super::*;
+use crate::metadata::HeldRecoveryPieces;
 use crate::recovery::segment::{
     ROOT_BODY_VERSION, RecoveryPublishConfig, RecoveryRootBody, SealedSegment,
     partition_payload_into_segments, seal_root_capsule, seal_segment,
 };
-use compact::{cleanup_pending_recovery_retirements_with_pool, retire_old_placements};
+use compact::{
+    cleanup_pending_recovery_retirements_with_pool, retire_old_placements,
+    retire_unneeded_placements, root_piece_ids,
+};
 
 #[allow(clippy::too_many_arguments)]
 async fn store_segment_erasure_coded_staged(
@@ -456,6 +460,9 @@ pub async fn publish_recovery_capsule_with_pool(
     .await
 }
 
+/// Distinct hosts that must confirm a new root before the shards of the previous one are deleted.
+const RECOMMENDED_QUORUM_HOSTS: usize = 3;
+
 /// Configurable uniform two-tier Recovery Capsule publisher (used in production & 5 TiB tests).
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
@@ -746,14 +753,43 @@ pub(super) async fn publish_recovery_capsule_internal(
         client: Arc<PlacementClient>,
         locator: [u8; 32],
         bytes: Arc<[u8]>,
-    ) -> (HostEndpoint, bool) {
+    ) -> (HostEndpoint, Result<(), crate::network::NetworkError>) {
         let ep = client.endpoint();
-        let ok = client.store_capsule(locator, bytes).await.is_ok();
-        (ep, ok)
+        let result = client.store_capsule(locator, bytes).await.map(|_| ());
+        (ep, result)
     }
+
+    // A host may save the new root even if its reply is lost or this app stops, and the others
+    // keep the previous root until they get the new one. Record the shards of both roots before
+    // sending, so that no later cleanup deletes shards that a host's root still refers to.
+    let held_before = run_db_blocking(|| metadata.held_recovery_pieces())
+        .map_err(RecoveryError::MetadataError)?
+        .unwrap_or_else(|| HeldRecoveryPieces {
+            settled: local_state
+                .published_root
+                .as_ref()
+                .map(root_piece_ids)
+                .unwrap_or_default(),
+            in_doubt: HashSet::new(),
+        });
+    let mut held_while_sending = held_before.clone();
+    held_while_sending
+        .in_doubt
+        .extend(root_piece_ids(&root_body));
+    run_db_blocking(|| metadata.set_held_recovery_pieces(Some(&held_while_sending)))
+        .map_err(RecoveryError::MetadataError)?;
 
     let mut confirmed_accounts = HashSet::new();
     let mut confirmed_peers: Vec<Vec<u8>> = Vec::new();
+    // Small networks cannot reach the recommended number, so there every host has to confirm.
+    let quorum = cursor
+        .replica_clients
+        .iter()
+        .map(|client| client.endpoint().account)
+        .collect::<HashSet<_>>()
+        .len()
+        .min(RECOMMENDED_QUORUM_HOSTS);
+    let mut all_refused = true;
     let mut client_iter = cursor.replica_clients.into_iter();
     let mut in_flight = FuturesUnordered::new();
 
@@ -763,8 +799,17 @@ pub(super) async fn publish_recovery_capsule_internal(
         }
     }
 
-    while let Some((ep, ok)) = in_flight.next().await {
-        if ok && confirmed_accounts.insert(ep.account) {
+    while let Some((ep, result)) = in_flight.next().await {
+        // After these two errors the root may still be on the host's disk.
+        all_refused &= matches!(
+            &result,
+            Err(crate::network::NetworkError::PlacementRejected(code)) if !matches!(
+                code,
+                crate::network::protocol::RemoteError::Internal
+                    | crate::network::protocol::RemoteError::StaleSequence
+            )
+        );
+        if result.is_ok() && confirmed_accounts.insert(ep.account) {
             confirmed_peers.push(ep.peer.to_bytes());
             if confirmed_accounts.len() >= TARGET_CONFIRMED_REPLICAS {
                 break;
@@ -779,6 +824,10 @@ pub(super) async fn publish_recovery_capsule_internal(
     drop(in_flight);
 
     if confirmed_peers.is_empty() {
+        if all_refused {
+            run_db_blocking(|| metadata.set_held_recovery_pieces(Some(&held_before)))
+                .map_err(RecoveryError::MetadataError)?;
+        }
         return Err(RecoveryError::CapsuleResolutionFailed);
     }
 
@@ -811,6 +860,10 @@ pub(super) async fn publish_recovery_capsule_internal(
         if let Err(err) = metadata.set_recovery_replicas(&confirmed_peers) {
             debug!(?err, "Failed persisting recovery replica list");
         }
+        let still_held = (confirmed_accounts.len() < quorum).then_some(&held_before);
+        metadata
+            .set_held_recovery_pieces(still_held)
+            .map_err(RecoveryError::MetadataError)?;
         Ok::<_, RecoveryError>(())
     })?;
 
@@ -828,8 +881,7 @@ pub(super) async fn publish_recovery_capsule_internal(
         ));
     }
 
-    let pending_retire = std::mem::take(&mut local_state.retiring_placements);
-    local_state.retiring_placements = retire_old_placements(pool, pending_retire).await;
+    retire_unneeded_placements(metadata, pool, &mut local_state).await?;
     let pending_unconfirmed = std::mem::take(&mut local_state.unconfirmed_staged_placements);
     local_state.unconfirmed_staged_placements =
         retire_old_placements(pool, pending_unconfirmed).await;
@@ -837,7 +889,6 @@ pub(super) async fn publish_recovery_capsule_internal(
         debug!(?err, "Failed committing post-retirement recovery state");
     }
 
-    const RECOMMENDED_QUORUM_HOSTS: usize = 3;
     if confirmed_accounts.len() < RECOMMENDED_QUORUM_HOSTS {
         warn!(
             sequence,
