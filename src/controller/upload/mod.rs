@@ -556,6 +556,21 @@ impl Controller {
         result
     }
 
+    /// The policy is chosen from the number of connected peers, but connected peers can be
+    /// full, out of credit, or relayed only. Apply the user's small-mesh setting here too.
+    fn can_relax_host_policy(&self, backup: &BackupIntent, error: &ControllerError) -> bool {
+        let config = self.config.active();
+        backup.policy == BackupPolicy::IndependentHosts
+            && config.network.mode == NetworkMode::Open
+            && config.network.allow_degraded_open_mesh
+            && match error {
+                ControllerError::InsufficientPeers { have, .. }
+                | ControllerError::InsufficientPeersWithBreakdown { have, .. } => *have > 0,
+                ControllerError::InsufficientCredit { eligible, .. } => *eligible > 0,
+                error => distribute::is_peer_failover_error(error),
+            }
+    }
+
     async fn upload_chunks(
         &self,
         path: &Path,
@@ -563,6 +578,7 @@ impl Controller {
         transfer: &mut TransferProgress,
         persist_local_source: bool,
     ) -> Result<Uuid, ControllerError> {
+        let mut backup = backup.clone();
         let mut file = tokio::fs::File::open(path).await?;
         let cpu = PlacementCpu::with_workers(self.workers.clone());
         let mut chunk = transfer.chunks_completed.min(transfer.total_chunks);
@@ -655,12 +671,30 @@ impl Controller {
                 .distribute_shards(
                     shards,
                     &manifest,
-                    backup,
+                    &backup,
                     permit.clone(),
                     &mut verified_pool,
                     stripe_progress.as_ref(),
                 )
-                .await?;
+                .await;
+            let successful = match successful {
+                Err(error) if self.can_relax_host_policy(&backup, &error) => {
+                    tracing::warn!(
+                        file_id = %id,
+                        %error,
+                        "Too few eligible hosts for independent placement; continuing with fewer"
+                    );
+                    let version = backup.file_version_id;
+                    self.metadata_work(move |db| db.relax_unfinished_backup_policy(id, version))
+                        .await?;
+                    backup.policy = BackupPolicy::DegradedAlpha;
+                    // Placements already made for this stripe are found again by shard index.
+                    total = committed_before_stripe;
+                    file.seek(std::io::SeekFrom::Start(total)).await?;
+                    continue;
+                }
+                result => result?,
+            };
             self.check_upload_running(transfer.id)?;
             if successful < TOTAL_SHARDS {
                 return Err(ControllerError::UploadFailed {
