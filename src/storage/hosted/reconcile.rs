@@ -302,7 +302,10 @@ pub(super) fn reconcile(
             let entry = entry?;
             if entry.file_type()?.is_file() {
                 if let Some(file_name) = entry.file_name().to_str()
-                    && (file_name.starts_with(".tmp-") || file_name.ends_with(".tmp"))
+                    && (file_name.starts_with(".tmp-")
+                        || file_name.ends_with(".tmp")
+                        // `atomic_write` names its temporary file `<name>.tmp-<uuid>`.
+                        || file_name.contains(".capsule.tmp-"))
                 {
                     let _ = fs::remove_file(entry.path());
                     continue;
