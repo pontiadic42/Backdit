@@ -56,6 +56,38 @@ impl MetadataDb {
         Ok(())
     }
 
+    /// Relax an unfinished `IndependentHosts` upload to `DegradedAlpha`, so the background
+    /// rebalance can promote it again later. Returns `Ok(true)` if the policy changed.
+    pub fn relax_unfinished_backup_policy(
+        &self,
+        file_id: Uuid,
+        version: Uuid,
+    ) -> Result<bool, MetadataError> {
+        let mut transaction = self.begin_write_critical()?;
+        transaction.set_durability(Durability::Immediate)?;
+        let mut changed = false;
+        {
+            let mut table = transaction.open_table(super::tables::TABLE_BACKUP_INTENTS)?;
+            let pending = super::backup_ops::pending_backup_intent_key(file_id, version);
+            for key in [pending.as_slice(), file_id.as_bytes().as_slice()] {
+                let existing = table
+                    .get(key)?
+                    .map(|val| deserialize::<super::BackupIntent>(val.value()))
+                    .transpose()?;
+                if let Some(mut intent) = existing
+                    && intent.file_version_id == version
+                    && intent.policy == super::BackupPolicy::IndependentHosts
+                {
+                    intent.policy = super::BackupPolicy::DegradedAlpha;
+                    table.insert(key, serialize(&intent)?.as_slice())?;
+                    changed = true;
+                }
+            }
+        }
+        transaction.commit()?;
+        Ok(changed)
+    }
+
     /// Promote a `DegradedAlpha` backup intent to `IndependentHosts` once all stripes have been
     /// rebalanced onto 14 independent host accounts. Returns `Ok(true)` if the policy changed.
     pub fn upgrade_backup_policy_to_independent(
