@@ -61,6 +61,9 @@ fn platform_supported() -> bool {
 pub struct AutostartStatus {
     pub supported: bool,
     pub enabled: bool,
+    /// The registered entry starts another program or configuration than this one, for example
+    /// because Backdit was moved after autostart was enabled.
+    pub outdated: bool,
     pub executable_path: String,
     pub temporary_location_warning: Option<String>,
 }
@@ -305,7 +308,7 @@ mod platform {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let (key, _) = hkcu.create_subkey(REG_KEY)?;
 
-        let command = super::build_windows_run_command(daemon_path, config_dir)?;
+        let command = entry(daemon_path, config_dir)?;
         key.set_value(super::APP_NAME, &command)?;
 
         Ok(())
@@ -329,17 +332,21 @@ mod platform {
         }
     }
 
-    pub fn is_enabled() -> anyhow::Result<bool> {
+    pub fn entry(daemon_path: &Path, config_dir: Option<&Path>) -> anyhow::Result<String> {
+        super::build_windows_run_command(daemon_path, config_dir)
+    }
+
+    pub fn registered_entry() -> anyhow::Result<Option<String>> {
         use winreg::RegKey;
         use winreg::enums::*;
 
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let key = match hkcu.open_subkey(REG_KEY) {
             Ok(k) => k,
-            Err(_) => return Ok(false),
+            Err(_) => return Ok(None),
         };
 
-        Ok(key.get_value::<String, _>(super::APP_NAME).is_ok())
+        Ok(key.get_value::<String, _>(super::APP_NAME).ok())
     }
 }
 
@@ -365,7 +372,7 @@ mod platform {
         let launch_agents = get_launch_agents_dir()?;
         fs::create_dir_all(&launch_agents)?;
 
-        let plist_content = super::build_macos_plist(daemon_path, config_dir)?;
+        let plist_content = entry(daemon_path, config_dir)?;
 
         let path = plist_path()?;
         fs::write(&path, plist_content)?;
@@ -381,8 +388,12 @@ mod platform {
         Ok(())
     }
 
-    pub fn is_enabled() -> anyhow::Result<bool> {
-        Ok(plist_path()?.exists())
+    pub fn entry(daemon_path: &Path, config_dir: Option<&Path>) -> anyhow::Result<String> {
+        super::build_macos_plist(daemon_path, config_dir)
+    }
+
+    pub fn registered_entry() -> anyhow::Result<Option<String>> {
+        super::read_entry(&plist_path()?)
     }
 }
 
@@ -408,7 +419,7 @@ mod platform {
         let autostart_dir = get_autostart_dir()?;
         fs::create_dir_all(&autostart_dir)?;
 
-        let desktop_content = super::build_linux_desktop_entry(daemon_path, config_dir)?;
+        let desktop_content = entry(daemon_path, config_dir)?;
 
         let path = desktop_path()?;
         fs::write(&path, desktop_content)?;
@@ -424,8 +435,12 @@ mod platform {
         Ok(())
     }
 
-    pub fn is_enabled() -> anyhow::Result<bool> {
-        Ok(desktop_path()?.exists())
+    pub fn entry(daemon_path: &Path, config_dir: Option<&Path>) -> anyhow::Result<String> {
+        super::build_linux_desktop_entry(daemon_path, config_dir)
+    }
+
+    pub fn registered_entry() -> anyhow::Result<Option<String>> {
+        super::read_entry(&desktop_path()?)
     }
 }
 
@@ -441,8 +456,21 @@ mod platform {
         anyhow::bail!("OS autostart is not supported on this platform")
     }
 
-    pub fn is_enabled() -> anyhow::Result<bool> {
-        Ok(false)
+    pub fn entry(_daemon_path: &Path, _config_dir: Option<&Path>) -> anyhow::Result<String> {
+        anyhow::bail!("OS autostart is not supported on this platform")
+    }
+
+    pub fn registered_entry() -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn read_entry(path: &Path) -> anyhow::Result<Option<String>> {
+    match std::fs::read(path) {
+        Ok(entry) => Ok(Some(String::from_utf8_lossy(&entry).into_owned())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -473,18 +501,24 @@ pub fn is_autostart_enabled() -> anyhow::Result<bool> {
     if !is_supported() {
         return Ok(false);
     }
-    platform::is_enabled()
+    Ok(platform::registered_entry()?.is_some())
 }
 
 /// Query autostart capability and current state.
 pub fn status() -> anyhow::Result<AutostartStatus> {
     let supported = is_supported();
-    let enabled = if supported {
-        platform::is_enabled()?
+    let registered = if supported {
+        platform::registered_entry()?
     } else {
-        false
+        None
     };
     let daemon_path = get_daemon_path().ok();
+    let outdated = match (&registered, daemon_path.as_deref()) {
+        (Some(registered), Some(path)) => {
+            platform::entry(path, active_explicit_config_dir().as_deref())? != *registered
+        }
+        _ => false,
+    };
     let executable_path = daemon_path
         .as_deref()
         .map(format_exe_path)
@@ -494,7 +528,8 @@ pub fn status() -> anyhow::Result<AutostartStatus> {
         .and_then(temporary_location_warning_for);
     Ok(AutostartStatus {
         supported,
-        enabled,
+        enabled: registered.is_some(),
+        outdated,
         executable_path,
         temporary_location_warning,
     })
