@@ -10,6 +10,8 @@ use std::collections::HashMap;
 pub enum RepairOutcome {
     /// Actual missing/corrupt shards replaced and committed (`n > 0`).
     Repaired(usize),
+    /// Some missing shards replaced and committed (`n > 0`); others still need a host.
+    PartiallyRepaired(usize),
     /// Stripe probed and verified at full target redundancy; nothing left to repair.
     AlreadyHealthy,
     /// Deferred due to local bandwidth budget, concurrency cap, cooldown, or disabled/metered pause.
@@ -188,7 +190,7 @@ impl Controller {
             .repair_stripe_inner(key, &manifest, &backup, &config, admission.clone(), &claim)
             .await;
         match &res {
-            Ok(RepairOutcome::Repaired(_)) => {}
+            Ok(RepairOutcome::Repaired(_) | RepairOutcome::PartiallyRepaired(_)) => {}
             Ok(RepairOutcome::AlreadyHealthy) => {
                 let policy = config.policy.clone();
                 let c = claim.clone();
@@ -1191,7 +1193,11 @@ impl Controller {
                 repaired_shards = published_count,
                 "Repaired stripe after remote placement and metadata commit"
             );
-            Ok(RepairOutcome::Repaired(published_count))
+            if remaining_failed_indices.is_empty() {
+                Ok(RepairOutcome::Repaired(published_count))
+            } else {
+                Ok(RepairOutcome::PartiallyRepaired(published_count))
+            }
         } else {
             Ok(RepairOutcome::AlreadyHealthy)
         }

@@ -26,13 +26,40 @@ mod worker;
 
 pub use execute::RepairOutcome;
 
+/// What a manual repair achieved for the whole file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepairStatus {
+    /// Pieces were replaced and every chunk is back at its target.
+    Repaired,
+    /// Every chunk was checked and already at its target.
+    Healthy,
+    /// At least one chunk is still below its target.
+    Incomplete,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RepairResult {
     pub file_id: Uuid,
+    /// Chunks that received at least one new piece, including partly repaired ones.
     pub chunks_repaired: usize,
     pub shards_regenerated: usize,
     pub new_peer_assignments: usize,
     pub excluded_peers: Vec<Vec<u8>>,
+    /// Chunks still below their target: no host was free, or the repair was deferred.
+    pub chunks_unrepaired: usize,
+}
+
+impl RepairResult {
+    pub fn status(&self) -> RepairStatus {
+        if self.chunks_unrepaired > 0 {
+            RepairStatus::Incomplete
+        } else if self.shards_regenerated > 0 {
+            RepairStatus::Repaired
+        } else {
+            RepairStatus::Healthy
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +113,7 @@ impl Controller {
             shards_regenerated: 0,
             new_peer_assignments: 0,
             excluded_peers: Vec::new(),
+            chunks_unrepaired: 0,
         };
 
         let mut any_already_healthy = false;
@@ -96,15 +124,24 @@ impl Controller {
                     result.shards_regenerated += published;
                     result.new_peer_assignments += published;
                 }
+                Ok(RepairOutcome::PartiallyRepaired(published)) => {
+                    result.chunks_repaired += 1;
+                    result.chunks_unrepaired += 1;
+                    result.shards_regenerated += published;
+                    result.new_peer_assignments += published;
+                }
                 Ok(RepairOutcome::AlreadyHealthy) => {
                     any_already_healthy = true;
                 }
-                Ok(RepairOutcome::DeferredLocalPressure) => {}
+                Ok(RepairOutcome::DeferredLocalPressure) => {
+                    result.chunks_unrepaired += 1;
+                }
                 Err(
                     ControllerError::InsufficientPeers { .. }
                     | ControllerError::InsufficientPeersWithBreakdown { .. },
                 ) => {
                     tracing::warn!(?key, "Insufficient peers to repair stripe");
+                    result.chunks_unrepaired += 1;
                 }
                 Err(e) => return Err(e),
             }

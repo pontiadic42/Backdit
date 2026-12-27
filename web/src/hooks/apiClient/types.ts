@@ -460,11 +460,13 @@ export interface AuditFileResult {
 }
 
 export interface RepairFileResult {
-    status: string;
+    status: 'repaired' | 'healthy' | 'incomplete';
     file_id: string;
     chunks_repaired: number;
     shards_regenerated: number;
     new_peer_assignments: number;
+    /** Chunks still below their target after the repair. */
+    chunks_unrepaired: number;
 }
 
 export interface PublishRecoveryResponse {
