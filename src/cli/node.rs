@@ -197,6 +197,9 @@ async fn run_owned_node_with_tray(
         )
         .with_bandwidth(bandwidth_manager.clone()),
     );
+    if let Err(error) = controller.clean_up_interrupted_restores().await {
+        tracing::warn!(%error, "Could not clean up interrupted restores");
+    }
 
     let api = Arc::new(ApiState {
         db: db.clone(),
