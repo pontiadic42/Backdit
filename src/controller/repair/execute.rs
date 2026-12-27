@@ -35,6 +35,7 @@ fn is_repair_store_failover_error(err: &NetworkError) -> bool {
                 | RemoteError::QuotaExceeded
         ) | NetworkError::Protocol(_)
             | NetworkError::PeerUnreachable(_)
+            | NetworkError::NotHosting(_)
     )
 }
 

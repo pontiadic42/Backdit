@@ -16,6 +16,7 @@ pub(super) enum AuditErrorClass {
 pub(super) fn classify_audit_rpc_error(err: &NetworkError) -> AuditErrorClass {
     match err {
         NetworkError::PeerUnreachable(_)
+        | NetworkError::NotHosting(_)
         | NetworkError::ChannelClosed
         | NetworkError::ResourceUnavailable => AuditErrorClass::Unreachable,
         NetworkError::PlacementRejected(RemoteError::ResourceUnavailable) => AuditErrorClass::Busy,
@@ -350,6 +351,7 @@ impl Sentinel {
 
                         if let Err(
                             NetworkError::PeerUnreachable(_)
+                            | NetworkError::NotHosting(_)
                             | NetworkError::ResourceUnavailable
                             | NetworkError::ChannelClosed,
                         ) = pool.connect_hint(endpoint, &host.addresses).await
@@ -368,6 +370,7 @@ impl Sentinel {
                             Ok(c) => c,
                             Err(
                                 NetworkError::PeerUnreachable(_)
+                                | NetworkError::NotHosting(_)
                                 | NetworkError::ResourceUnavailable
                                 | NetworkError::ChannelClosed
                                 | NetworkError::PlacementRejected(
