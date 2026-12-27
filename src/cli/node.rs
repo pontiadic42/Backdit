@@ -140,8 +140,6 @@ async fn run_owned_node_with_tray(
         )
         .with_bandwidth(bandwidth_manager.clone()),
     );
-    // Before the API can start new ones.
-    let interrupted_folders = backdit::api::interrupted_folder_backups(&controller);
 
     let api = Arc::new(ApiState {
         db: db.clone(),
@@ -156,6 +154,8 @@ async fn run_owned_node_with_tray(
         shutdown_token: Some(cancel.clone()),
         summary_cache: Arc::default(),
     });
+    // Before the API can start new ones.
+    let interrupted_folders = backdit::api::interrupted_folder_backups(&controller);
     {
         let metrics_api = api.clone();
         let stop = cancel.clone();
