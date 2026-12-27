@@ -188,7 +188,7 @@ impl OwnerTransfers {
         intents: Vec<OwnerPlacementIntent>,
     ) -> Result<Vec<Uuid>, ControllerError> {
         self.check_running()?;
-        let _slot = self.admit()?;
+        let _slot = self.admit_waiting().await?;
         if intents.is_empty() || intents.len() > crate::config::TOTAL_SHARDS {
             return Err(invalid("Store preparation exceeds one stripe"));
         }
@@ -298,7 +298,7 @@ impl OwnerTransfers {
         on_progress: Option<crate::network::protocol::wire::WireProgressCallback>,
     ) -> Result<(JournalEntry, PlacementRecord), ControllerError> {
         self.check_running()?;
-        let _slot = self.admit()?;
+        let _slot = self.admit_waiting().await?;
         let (mut journal, mut placement) = self.load(journal_id).await?;
         if !matches!(journal.kind, JournalKind::Upload | JournalKind::Repair) {
             return Err(invalid("Journal is not a Store intent"));
