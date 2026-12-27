@@ -308,7 +308,9 @@ async fn production_local_folder_backup_continues_after_a_restart() {
             controller.resume_upload(transfer.id).await.unwrap();
         }
         let stop = tokio_util::sync::CancellationToken::new();
-        crate::api::resume_folder_backups(&controller, &stop).await;
+        let jobs = crate::api::interrupted_folder_backups(&controller);
+        assert_eq!(jobs.len(), 1);
+        crate::api::resume_folder_backups(&controller, jobs, &stop).await;
 
         let mut stored: Vec<_> = owner.db.list_files().unwrap();
         stored.sort_by(|a, b| a.name.cmp(&b.name));
@@ -334,6 +336,66 @@ async fn production_local_folder_backup_continues_after_a_restart() {
                 .count(),
             0
         );
+        drop(controller);
+        owner.stop().await;
+        host.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_local_folder_backup_started_after_launch_is_stored_once() {
+    use tower::ServiceExt;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let host = Disk::new(238).launch(true).await;
+        let owner = private_owner_disk(239, &host).launch(true).await;
+        owner_pool(&owner, &host)
+            .await
+            .discover(host.peer())
+            .await
+            .unwrap();
+        let controller = file_controller(&owner).await;
+        let interrupted = crate::api::interrupted_folder_backups(&controller);
+
+        // The folder is still being backed up when the interrupted ones are continued.
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        host.host.test_after_publication(move || {
+            let _ = ready.send(());
+            let _ = held.recv();
+            Ok(())
+        });
+        let (app, token) = file_api(&owner, controller.clone());
+        let folder = tempfile::tempdir().unwrap();
+        for index in 0..5 {
+            std::fs::write(folder.path().join(format!("{index}.txt")), "new").unwrap();
+        }
+        let body = serde_json::json!({ "path": folder.path().to_string_lossy() });
+        let response = app
+            .oneshot(post_auth_request(
+                &token,
+                "/api/v1/files/upload-local",
+                axum::body::Body::from(body.to_string()),
+                "application/json",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+        started.await.unwrap();
+        release.send(()).unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        crate::api::resume_folder_backups(&controller, interrupted, &stop).await;
+
+        let jobs = owner.disk.config.active().storage.data_dir;
+        while std::fs::read_dir(jobs.join("folder-backups"))
+            .unwrap()
+            .count()
+            > 0
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(owner.db.list_files().unwrap().len(), 5);
         drop(controller);
         owner.stop().await;
         host.stop().await;
