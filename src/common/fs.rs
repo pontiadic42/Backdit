@@ -134,9 +134,39 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Null-terminated path for direct Win32 calls, in the extended-length form that is not limited to
+/// `MAX_PATH`. The standard library does this for its own calls.
+#[cfg(windows)]
+fn extended_length_path(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+
+    // Extended-length paths are not normalized by Windows, so resolve the path first.
+    let absolute = std::path::absolute(path)?;
+    let plain: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    if plain.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains a null character",
+        ));
+    }
+    let (prefix, rest) = match absolute.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(_) => (r"\\?\", plain.as_slice()),
+            Prefix::UNC(..) => (r"\\?\UNC\", &plain[2..]),
+            _ => ("", plain.as_slice()),
+        },
+        _ => ("", plain.as_slice()),
+    };
+    Ok(prefix
+        .encode_utf16()
+        .chain(rest.iter().copied())
+        .chain(Some(0))
+        .collect())
+}
+
 #[cfg(windows)]
 fn create_owner_only_windows_directory(path: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::{
         Foundation::LocalFree,
         Security::{
@@ -147,6 +177,7 @@ fn create_owner_only_windows_directory(path: &Path) -> io::Result<()> {
         },
         Storage::FileSystem::CreateDirectoryW,
     };
+    let wide = extended_length_path(path)?;
     let sddl: Vec<u16> = "D:P(A;OICI;FA;;;OW)\0".encode_utf16().collect();
     let mut descriptor = std::ptr::null_mut();
     // SAFETY: terminated input and live out pointer; descriptor is LocalAlloc-owned.
@@ -166,7 +197,6 @@ fn create_owner_only_windows_directory(path: &Path) -> io::Result<()> {
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: both buffers and descriptor remain live for directory creation.
     let success = unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) };
     let failure = (success == 0).then(io::Error::last_os_error);
@@ -182,7 +212,7 @@ fn create_owner_only_windows_directory(path: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 fn create_owner_only_windows_file(path: &Path) -> io::Result<File> {
-    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::{
         Foundation::{INVALID_HANDLE_VALUE, LocalFree},
         Security::{
@@ -196,6 +226,7 @@ fn create_owner_only_windows_file(path: &Path) -> io::Result<File> {
             FILE_SHARE_READ,
         },
     };
+    let wide = extended_length_path(path)?;
     // Protected DACL with one owner-rights ACE: no inherited group access.
     let sddl: Vec<u16> = "D:P(A;;FA;;;OW)\0".encode_utf16().collect();
     let mut descriptor = std::ptr::null_mut();
@@ -216,7 +247,6 @@ fn create_owner_only_windows_file(path: &Path) -> io::Result<File> {
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: both buffers and the descriptor remain live for this synchronous
     // call. CREATE_NEW refuses to overwrite or follow an existing file.
     let handle = unsafe {
@@ -421,5 +451,44 @@ mod tests {
         #[cfg(not(windows))]
         assert_eq!(attempts, 1, "Non-Windows path removes on the first attempt");
         assert!(!path.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn private_files_and_folders_can_have_long_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut root = dir.path().to_path_buf();
+        while root.as_os_str().len() < 300 {
+            root.push("d".repeat(50));
+        }
+        std::fs::create_dir_all(&root).unwrap();
+
+        let path = root.join("piece.tmp");
+        let mut file = create_new_file(&path, Some(0o600)).unwrap();
+        file.write_all(b"data").unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&path).unwrap(), b"data");
+        let again = create_new_file(&path, Some(0o600)).unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
+
+        let private = root.join("private");
+        create_private_dir(&private).unwrap();
+        create_private_dir(&private).unwrap();
+        assert!(private.is_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extended_length_path_covers_each_path_form() {
+        for (input, expected) in [
+            (r"C:\a\b", r"\\?\C:\a\b"),
+            (r"C:/a/./b", r"\\?\C:\a\b"),
+            (r"\\server\share\a", r"\\?\UNC\server\share\a"),
+            (r"\\?\C:\a\b", r"\\?\C:\a\b"),
+        ] {
+            let wide = extended_length_path(Path::new(input)).unwrap();
+            assert_eq!(String::from_utf16(&wide).unwrap(), format!("{expected}\0"));
+        }
+        assert!(extended_length_path(Path::new("C:\\a\0b")).is_err());
     }
 }
