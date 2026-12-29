@@ -434,7 +434,11 @@ impl GarbageCollector {
                         );
                         continue;
                     }
-                    self.db.finish_hosted_delete(&record)?;
+                    if record.evicted_at > 0 {
+                        self.db.finish_hosted_eviction(&record, now)?;
+                    } else {
+                        self.db.finish_hosted_delete(&record)?;
+                    }
                     cleaned += 1;
                 }
                 HostedPlacementState::Committed => {

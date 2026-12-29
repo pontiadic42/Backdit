@@ -1,4 +1,4 @@
-# Backdit Quickstart & Backup Workflows (`v0.1.23`)
+# Backdit Quickstart & Backup Workflows (`v0.1.24`)
 
 Backdit is a single self-contained binary with an embedded Web UI.
 
@@ -227,7 +227,7 @@ If your desktop session is started by `systemd` and `ulimit -l` still shows a lo
 - **Liveness probe (unauthenticated, zero secrets):**
   ```bash
   curl -s http://127.0.0.1:9011/healthz
-  # {"profile":"desktop","status":"ok","version":"0.1.23"}
+  # {"profile":"desktop","status":"ok","version":"0.1.24"}
   ```
 - **Prometheus metrics (Bearer-authenticated by default):**
   ```bash
